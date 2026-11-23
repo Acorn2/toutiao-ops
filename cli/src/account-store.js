@@ -48,9 +48,9 @@ export function ensurePrivateDir(path) {
   return path;
 }
 
-export function prepareAccount(account) {
-  const dir = getAccountDir(account);
-  for (const path of [BASE_DIR, join(BASE_DIR, 'accounts'), dir]) ensurePrivateDir(path);
+export function prepareAccount(account, baseDir = BASE_DIR) {
+  const dir = getAccountDir(account, baseDir);
+  for (const path of [baseDir, join(baseDir, 'accounts'), dir]) ensurePrivateDir(path);
   return dir;
 }
 
@@ -103,9 +103,9 @@ export function listAccounts(baseDir = BASE_DIR) {
   return { success: true, accounts, count: accounts.length };
 }
 
-export function bindAccount(account, identity, expectedUserId, egoProfileId) {
+export function bindAccount(account, identity, expectedUserId, egoProfileId, baseDir = BASE_DIR) {
   if (!identity?.userId) fail('IDENTITY_UNAVAILABLE', '无法提取稳定账号 ID，请人工确认后台身份');
-  const previous = readAccountMeta(account);
+  const previous = readAccountMeta(account, baseDir);
   if (!previous?.userId && !expectedUserId) fail('IDENTITY_CONFIRMATION_REQUIRED', '首次绑定必须提供 --expect-user-id，以确认 Ego Profile 中的账号身份');
   if ((previous?.userId && previous.userId !== identity.userId) || (expectedUserId && expectedUserId !== identity.userId)) {
     fail('ACCOUNT_MISMATCH', '当前登录身份与账号别名绑定不一致；请使用独立别名');
@@ -114,7 +114,7 @@ export function bindAccount(account, identity, expectedUserId, egoProfileId) {
     fail('EGO_PROFILE_CONFLICT', '该别名已绑定另一个 Ego Profile');
   }
   const profileId = egoProfileId ?? previous?.egoProfileId;
-  writePrivateJson(join(prepareAccount(account), 'meta.json'), {
+  writePrivateJson(join(prepareAccount(account, baseDir), 'meta.json'), {
     userId: identity.userId, username: identity.username || previous?.username || '', lastLogin: new Date().toISOString(),
     ...(profileId != null ? { egoProfileId: profileId } : {}),
   });

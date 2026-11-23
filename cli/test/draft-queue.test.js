@@ -131,6 +131,7 @@ test('中断或未确认的任务按编号恢复时仅回查，并阻止未经�
   assert.equal(recovered.tasks[0].status, 'unverified');
   assert.equal(recovered.tasks[0].draft_url, null);
   await assert.rejects(f.queue.run({ account: 'account_b', id: task.id }), { code: 'DRAFT_JOB_NOT_FOUND' });
+  await assert.rejects(f.queue.run({ account: 'account_b', taskId: task.id }), { code: 'DRAFT_JOB_NOT_FOUND' });
 });
 
 test('账号重新绑定或稿件版本变化后，在浏览器启动前停止', async () => {

@@ -14,3 +14,6 @@ browser-data/
 accounts/
 diagnostics/
 results/
+__pycache__/
+*.pyc
+docs/overview-preview.png

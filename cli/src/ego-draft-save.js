@@ -8,7 +8,7 @@ const IN_FLIGHT_AFTER_REJECTION_MS = 3_000;
 const ID_FIELDS = ['pgc_id', 'draft_id', 'article_id', 'group_id', 'item_id', 'gid', 'id'];
 const COVER_FIELDS = ['pgc_feed_covers', 'cover_images', 'covers', 'cover_image', 'cover'];
 
-function parseJson(raw) {
+export function parseJson(raw) {
   // Chromium returns JSON text. Preserve numeric IDs beyond JS integer precision.
   try {
     return JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, token =>

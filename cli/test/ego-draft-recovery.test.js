@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EgoDraftPage } from '../src/ego-draft-page.js';
+import { EgoDraftPage, waitForEditorIdle } from '../src/ego-draft-page.js';
 import { contentSnapshot } from '../src/article-records.js';
 import { executeArticle } from '../src/article-workflow.js';
 
@@ -69,4 +69,23 @@ test('重新启动后按已绑定账号和已有草稿 ID 只读报告缺失的�
   storedId = '201';
   assert.equal((await reopen()).diagnostic.lookup.persisted, undefined);
   assert.equal(entry.article_id, '200');
+});
+
+test('waitForEditorIdle 等待保存状态就绪并在无保存冲突时即时返回', async () => {
+  let calls = 0;
+  const page = {
+    waitForFunction: async fn => {
+      calls++;
+      globalThis.document = {
+        querySelector: () => ({ textContent: calls === 1 ? '草稿保存中...' : '草稿已保存' }),
+      };
+      const idle = fn('.footer-draft-save .footer-tip-save');
+      delete globalThis.document;
+      return idle;
+    },
+  };
+  await waitForEditorIdle(page);
+  assert.equal(calls, 1);
+  await waitForEditorIdle(null);
+  await waitForEditorIdle({});
 });

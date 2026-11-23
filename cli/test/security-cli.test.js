@@ -44,6 +44,15 @@ test('CLI 参数失败均为 JSON 和非零退出码', () => {
   ]) {
     const run = invoke(args); assert.equal(run.status, 1, JSON.stringify(args)); assert.equal(run.result.success, false); assert.equal(run.stderr, '');
   }
+  const hint1 = invoke(['draft', 'add']);
+  assert.equal(hint1.status, 1);
+  assert.equal(hint1.result.error_code, 'CLI_ARGUMENT_ERROR');
+  assert.match(hint1.result.message, /drafts add/);
+
+  const hint2 = invoke(['drafts', 'submit']);
+  assert.equal(hint2.status, 1);
+  assert.equal(hint2.result.error_code, 'CLI_ARGUMENT_ERROR');
+  assert.match(hint2.result.message, /draft submit/);
 });
 test('--account 支持命令前后，旧发表和浏览器入口在解析时拒绝', () => {
   for (const args of [
@@ -58,7 +67,7 @@ test('--account 支持命令前后，旧发表和浏览器入口在解析时拒�
     assert.equal(run.status, 1);
     assert.equal(run.result.error_code, 'CLI_ARGUMENT_ERROR');
   }
-  assert.equal(invoke(['auth', 'login', '--account', 'fixture']).status, 1);
+  assert.equal(invoke(['auth', 'login', '--account', 'fixture', '--headless']).result.error_code, 'CLI_ARGUMENT_ERROR');
   assert.equal(invoke(['publish', 'article', '--dry-run', '--browser', 'other']).result.error_code, 'BROWSER_UNSUPPORTED');
 });
 test('结果文件不覆盖正文、现有文件或符号链接', () => {
@@ -94,6 +103,14 @@ test('未绑定账号在本地提示绑定 Ego Profile', () => {
   assert.equal(run.status, 1);
   assert.equal(run.result.action, 'auth_check');
   assert.equal(run.result.error_code, 'EGO_ACCOUNT_UNBOUND');
+  const canary = invoke(['auth', 'canary', '--account', 'fixture_unbound']);
+  assert.equal(canary.status, 1);
+  assert.equal(canary.result.action, 'auth_canary');
+  assert.equal(canary.result.error_code, 'EGO_ACCOUNT_UNBOUND');
+  const unlock = invoke(['auth', 'unlock', '--account', 'fixture_unbound']);
+  assert.equal(unlock.status, 0);
+  assert.equal(unlock.result.action, 'auth_unlock');
+  assert.equal(unlock.result.released, false);
 });
 test('首次绑定限制新别名格式，已有别名仍按原规则核对身份', () => {
   const bind = account => invoke(['auth', 'bind-ego', '--account', account, '--profile-id', 'fixture-profile']);
@@ -114,4 +131,19 @@ test('首次绑定限制新别名格式，已有别名仍按原规则核对身�
   const rebind = invoke(['auth', 'bind-ego', '--account', legacy, '--profile-id', 'fixture-profile', '--expect-user-id', '200']);
   assert.equal(rebind.result.error_code, 'ACCOUNT_MISMATCH');
   assert.deepEqual(JSON.parse(readFileSync(metaPath, 'utf8')), meta);
+
+  // 僵尸锁诊断与 --auto-heal 恢复
+  const zombieAccount = 'fixture_zombie';
+  const locksDir = join(dir, '.toutiao-ops', 'locks');
+  ensurePrivateDir(locksDir);
+  const lockFile = join(locksDir, `${zombieAccount}.lock`);
+  writeFileSync(lockFile, JSON.stringify({ pid: 9999999, operation: 'article', acquired_at: new Date().toISOString() }));
+
+  const withoutHeal = invoke(['auth', 'check', '--account', zombieAccount]);
+  assert.equal(withoutHeal.status, 1);
+  assert.equal(withoutHeal.result.error_code, 'ACCOUNT_BUSY');
+  assert.match(withoutHeal.result.message, /auth unlock/);
+
+  const withHeal = invoke(['auth', 'check', '--account', zombieAccount, '--auto-heal']);
+  assert.equal(withHeal.result.error_code, 'EGO_ACCOUNT_UNBOUND');
 });

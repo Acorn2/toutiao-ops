@@ -1,29 +1,21 @@
 ---
-name: 今日头条长文章草稿助手
-description: 本地预览头条号长文章，使用指定账号的 Ego 浏览器 Profile 将稿件保存到草稿箱并核对正文。
-version: 1.0.2-article-v1
+name: toutiao-ops
+description: 在本机校验 Markdown 图文稿，将指定稿件存入指定头条号的草稿箱，或按已有任务编号只读回查。适用于写稿任务完稿后的单篇投递、定时交稿及草稿核对。
 ---
 
-# 头条号草稿工作流
+# 头条长文章草稿投递
 
-先读 docs/SECURITY_AUDIT.md、docs/ARTICLE_PUBLISHER_V1.md、docs/TEST_REPORT.md 和 AGENTS.md。
+使用本机已配置的 toutiao-ops 源码入口。若本文件与源码同目录，入口是本文件所在目录下的 `cli/index.js`。若客户端单独导入了技能，使用该客户端配置的源码入口绝对路径。所有命令都可以在写稿任务的工作目录执行。
 
-1. 根据用户给的稿件和素材整理标题、段落和图片位置。保留原稿，另存 UTF-8 Markdown，首个非空块可用一级标题。正文配图引用稿件目录内的本地文件。默认从正文自动选择封面，用户指定单图封面时传 `--cover`。素材缺失时如实说明。
-2. 由 Agent 调用本仓库的 `node cli/index.js` 执行 `--dry-run`。先验证整理后的稿件和配图，按需用 `--preview-file` 生成可打开的离线预览。依赖从 `cli/package-lock.json` 安装，使用 `npm ci --ignore-scripts --omit=optional`。禁用远程 npx 和原发布包。
-3. 为每个头条号使用单独的 Ego Profile。已有有效会话可用 `auth bind-ego` 绑定；新别名优先用昵称的小写拼音，词间用 `-`，重名可加 `-2`，不加通用前缀。首次绑定核对预期数字账号 ID。已有别名保持原样。登录失效或出现安全验证时由用户处理。
-4. 用户指定稿件、账号和存草稿动作后，显式执行 `--draft`，默认使用 Ego。将 Markdown 作为富文本粘贴，按原位置上传本地正文图片。每张图的 Markdown 替代文字填写到头条的图片描述栏，空白时取文件名，最多 50 字。有正文配图时默认用第一张作为单图封面，所有配图按原位置保留。存稿失败时保持原操作记录。Agent 流程止于草稿箱。
-5. 只有 `status: draft_saved` 且 `verified: true` 才报告已存草稿。返回账号别名、标题和可用的草稿入口。出现 `unverified` 时，先核对后台是否已有草稿，禁止改用正式提交或重复新建。客户端首次接入前，先完成一次真实账号的单篇草稿验收。
-
-默认 Ego 流程使用头条的「外部链接」工具处理 Markdown 识别出的站外裸网址。保留段落位置和引导文字，核对原生链接的目标地址后移除重复的裸网址。头条生成显示标题。重开回查核对链接地址和位置，失败的任务标为待处理。
-
-用户需要跨账号总览时，通过 `drafts add --account <alias> --content-file <path>` 将稿件登记进队列。获得存稿授权后，按账号执行 `drafts run`。用 `drafts overview` 刷新本地总览。按任务编号恢复结果不明的任务时，仅回查平台记录。
-
-以下命令供 Agent 执行。使用实际的稿件、可选封面和小写账号别名。
+1. 接收 UTF-8 Markdown 定稿绝对路径，保留原稿和素材。首个非空块为一级标题，正文中的本地配图与文稿一起保留，图注取自图片替代文字，默认首张配图作封面。若用户只要求检查或预览，执行本地校验；需要可打开的离线 HTML 时，见[长文章预览说明](docs/ARTICLE_PUBLISHER_V1.md)。
+2. 用户或定时任务配置已授权将本篇存入明确的头条号时，使用指定别名调用一次 `draft submit`。每次仅传入本篇定稿。新账号先由使用者完成 Ego 登录和身份绑定，步骤见[安装与账号绑定](README.md)。
+3. 从 stdout 读取 v1 JSON。仅在 `status` 为 `draft_saved` 且 `verified` 为 `true` 时报告已存草稿，交付账号、标题、任务编号与草稿入口。保存结果待核对时保留原稿、配图和任务编号，按编号执行 `draft reconcile`。若整份回执在传输中丢失，在相同绑定下用原稿重新调用 `submit` 找回原任务。
+4. 遇到登录、安全验证、绑定变化或残留锁时，报告任务编号、错误码及需要人工处理的步骤。工作流止于草稿箱，运营可在工作台的「本地队列」打开已核对的草稿。
 
 ```bash
-node cli/index.js publish article --content-file /absolute/path/article.md --dry-run
-node cli/index.js auth bind-ego --account tamen-houlai --profile-id '<Ego Profile ID>' --expect-user-id '<头条号数字 ID>'
-node cli/index.js publish article --account tamen-houlai --content-file /absolute/path/article.md --draft
+node "/absolute/path/to/toutiao-ops/cli/index.js" draft validate --content-file "/absolute/path/to/article.md"
+node "/absolute/path/to/toutiao-ops/cli/index.js" draft submit --account "<目标账号别名>" --content-file "/absolute/path/to/article.md"
+node "/absolute/path/to/toutiao-ops/cli/index.js" draft reconcile --account "<目标账号别名>" --task-id "<原任务编号>"
 ```
 
-stdout 是最终 JSON，诊断和操作记录仅存本机。来源与 MIT 归属见 NOTICE.md 和 LICENSE。
+输入约束、回执、退出码和重试规则见[单篇草稿协议](docs/DRAFT_API.md)。显式指定封面等进阶用法见[长文章 CLI](docs/ARTICLE_PUBLISHER_V1.md)。安装依赖时使用源码副本中的审计锁文件和 `npm ci --ignore-scripts --omit=optional`。来源与 MIT 归属见 [NOTICE.md](NOTICE.md)。

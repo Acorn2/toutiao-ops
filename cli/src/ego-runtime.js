@@ -6,10 +6,10 @@ import { BASE_DIR, assertLocalPath } from './account-store.js';
 import { withAccountLock } from './account-lock.js';
 import { OperationError } from './errors.js';
 
-export function withEgoLock(run) {
+export function withEgoLock(run, baseDir = BASE_DIR) {
   // Native paste uses the macOS clipboard, including across distinct browser profiles.
-  assertLocalPath(BASE_DIR);
-  return withAccountLock('clipboard', 'ego_browser', run, join(BASE_DIR, 'ego'));
+  assertLocalPath(baseDir);
+  return withAccountLock('clipboard', 'ego_browser', run, join(baseDir, 'ego'));
 }
 
 export function runEgo(method, payload) {

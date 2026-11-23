@@ -14,6 +14,7 @@ import { renderDraftOverview } from './draft-overview.js';
 import { runEgo } from './ego-runtime.js';
 
 const JOB_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+export const isJobId = value => typeof value === 'string' && JOB_ID.test(value);
 const STAGES = ['pending', 'running', 'verified', 'blocked', 'unverified'];
 const runSystemCommand = promisify(execFile);
 const RECOVERY = {
@@ -164,6 +165,16 @@ export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle,
   return {
     overview,
     snapshot,
+    verifiedTask(account, id) {
+      validateAccount(account);
+      if (!isJobId(id)) fail('DRAFT_JOB_INVALID', '请提供完整的草稿任务编号');
+      const job = readJobs().find(row => row.account === account && row.id === id);
+      if (!job) fail('DRAFT_JOB_NOT_FOUND', '指定账号没有这条草稿任务');
+      if (job.status !== 'verified' || !job.result?.verified || !draftUrl(job.result)) {
+        fail('DRAFT_NOT_VERIFIED', '草稿需经重开核对后才能提交发表');
+      }
+      return job;
+    },
     async open({ sync = false } = {}) {
       const syncFailures = [];
       if (sync) {
@@ -178,7 +189,14 @@ export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle,
             const cached = readPrivateJson(file);
             const previous = cached?.binding === binding ? cached : {};
             let result;
-            try { result = await readPublications({ profileId: meta.egoProfileId, expectedUserId: meta.userId }); }
+            const extra = previous.articles?.length
+              ? { stopAtUrls: previous.articles.map(a => a.url), cachedArticles: previous.articles }
+              : {};
+            try {
+              result = await readPublications({
+                profileId: meta.egoProfileId, expectedUserId: meta.userId, ...extra,
+              });
+            }
             catch (error) { result = failureResult({}, error); }
             const update = result.success
               ? { total: result.total, articles: result.articles, synced_at: new Date().toISOString(), sync_error: null }
@@ -210,36 +228,71 @@ export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle,
         return { ...result, success: false, error_code: 'DRAFT_OVERVIEW_OPEN_FAILED', message: '总览已刷新，可以用 overview_file 手动打开' };
       }
     },
-    async add(opts) {
+    async add(opts, retainSource) {
       const account = validateAccount(opts.account);
       const input = prepareArticle({ account, title: opts.title, contentFile: opts.contentFile, format: opts.format, draft: true });
       assertEgoDraftInput(input);
+      const matchingVersion = entry => entry.account === account && entry.signature === input.signature;
+      let registered;
       return withQueueLock(() => {
         const binding = egoBindingKey(readAccountMeta(account, baseDir));
         if (!binding) fail('EGO_ACCOUNT_UNBOUND', '请先用 auth bind-ego 绑定该账号');
-        let job = readJobs().find(entry => entry.account === account && entry.binding === binding && entry.signature === input.signature);
+        if (opts.expectedBinding && binding !== opts.expectedBinding) fail('DRAFT_BINDING_CHANGED', '账号绑定与预览时不一致');
+        if (opts.expectedSignature && input.signature !== opts.expectedSignature) fail('DRAFT_SOURCE_CHANGED', '稿件与预览版本不一致');
+        const versions = readJobs().filter(matchingVersion);
+        let job = versions.find(entry => entry.binding === binding);
+        if (!job && opts.guardRebound && versions.length) {
+          fail('DRAFT_BINDING_CHANGED', '相同稿件曾登记在此别名的其他绑定下，请核对目标账号');
+        }
         const already_queued = !!job;
         if (!job) {
           const now = new Date().toISOString();
           job = { schemaVersion: 1, id: randomUUID(), account, title: input.title, titleOverride: opts.title,
-            contentFile: input.sourcePath, format: opts.format || 'markdown', signature: input.signature, binding, status: 'pending', createdAt: now, updatedAt: now };
+            contentFile: retainSource ? retainSource() : input.sourcePath, format: opts.format || 'markdown', signature: input.signature, binding, status: 'pending', createdAt: now, updatedAt: now };
           saveJob(job);
+        } else if (retainSource) {
+          // An earlier CLI registration can refer to a moved or edited original.
+          let matches = false;
+          try {
+            matches = prepareArticle({ account, title: job.titleOverride, contentFile: job.contentFile,
+              format: job.format, draft: true }).signature === job.signature;
+          } catch { /* The newly previewed version has already passed validation. */ }
+          if (!matches) {
+            job = { ...job, contentFile: retainSource(), titleOverride: opts.title, format: opts.format || 'markdown' };
+            saveJob(job);
+          }
         }
+        registered = projectJob(job, binding);
         const { overview_file, overview_error } = overview();
-        return { success: true, action: 'draft_queue_add', already_queued, task: projectJob(job, binding), overview_file, overview_error };
+        return { success: true, action: 'draft_queue_add', already_queued, task: registered, overview_file, overview_error };
+      }).catch(error => {
+        // Atomic job files can identify an overlapping submission while the queue lock is held.
+        if (error.code === 'DRAFT_QUEUE_BUSY' && opts.guardRebound) {
+          const binding = egoBindingKey(readAccountMeta(account, baseDir));
+          const prior = readJobs().find(entry => entry.binding === binding && matchingVersion(entry));
+          if (prior) registered = projectJob(prior, binding);
+        }
+        if (registered) error.task = registered;
+        throw error;
       });
     },
 
     async run(opts) {
       const account = validateAccount(opts.account);
-      if (opts.id && !JOB_ID.test(opts.id)) fail('DRAFT_JOB_INVALID', '请使用总览中显示的完整任务编号');
+      const jobId = opts.id || opts.taskId;
+      if (jobId && !isJobId(jobId)) fail('DRAFT_JOB_INVALID', '请使用总览中显示的完整任务编号');
       return withQueueLock(async () => {
-        const jobs = readJobs().filter(job => job.account === account && (opts.id ? job.id === opts.id : job.status === 'pending'));
-        if (opts.id && !jobs.length) fail('DRAFT_JOB_NOT_FOUND', '指定账号没有这条发稿任务');
+        const jobs = readJobs().filter(job => job.account === account && (jobId ? job.id === jobId : job.status === 'pending'));
+        if (jobId && !jobs.length) fail('DRAFT_JOB_NOT_FOUND', '指定账号没有这条发稿任务');
         const tasks = [];
         for (const job of jobs) {
           const binding = egoBindingKey(readAccountMeta(account, baseDir));
-          const reconcileOnly = ['running', 'unverified', 'verified'].includes(job.status);
+          if (opts.expectedBinding && (binding !== opts.expectedBinding || job.binding !== binding)) {
+            fail('DRAFT_BINDING_CHANGED', '当前账号绑定与预览时不一致');
+          }
+          const recovery = ['running', 'unverified', 'verified'].includes(job.status);
+          const reconcileOnly = !!opts.reconcileOnly || recovery;
+          const lookupBeforeWrite = opts.reconcileOnly && !recovery;
           const execution = { account, title: job.titleOverride, contentFile: job.contentFile, format: job.format,
             draft: true, browser: 'ego', expectedSignature: job.signature, expectedBinding: job.binding, reconcileOnly };
           let result;
@@ -247,12 +300,19 @@ export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle,
             const error = new OperationError(binding ? 'DRAFT_BINDING_CHANGED' : 'EGO_ACCOUNT_UNBOUND', '当前账号绑定无法匹配登记时的目标');
             result = failureResult(execution, error);
           } else {
-            saveJob({ ...job, status: 'running', updatedAt: new Date().toISOString() });
-            overview();
+            if (!lookupBeforeWrite) {
+              saveJob({ ...job, status: 'running', updatedAt: new Date().toISOString() });
+              overview();
+            }
             try { result = await publish(execution); }
             catch (error) { result = failureResult(execution, error, { status: 'unverified' }); }
           }
           const finished = { ...job, ...summarizeResult(result, job, reconcileOnly), updatedAt: new Date().toISOString() };
+          // An inconclusive, read-only lookup must not consume a pending first submission.
+          if (lookupBeforeWrite && finished.status !== 'verified') {
+            tasks.push(projectJob(finished, binding));
+            break;
+          }
           try { saveJob(finished); }
           catch {
             tasks.push(projectJob({ ...job, status: 'unverified', result: { error_code: 'DRAFT_QUEUE_WRITE_FAILED', message: '无法记录本次结果，按任务编号回查。' } }, binding));

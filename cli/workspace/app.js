@@ -1,16 +1,23 @@
 import { computed, createApp, h, onMounted, onUnmounted, reactive, ref, watch } from '/vue.js';
 
+import { ImportPanel } from '/import-panel.js';
+import { AccountBindPanel, AccountSession } from '/account-panel.js';
+import { ContentPanel } from '/content-panel.js';
+import { ReportPanel } from '/report-panel.js';
+
 const tabs = [
+  { id: 'queue', name: '本地发稿队列' },
   { id: 'drafts', name: '头条草稿箱' },
-  { id: 'published', name: '已发布文章' },
-  { id: 'queue', name: '本地队列' },
 ];
 const errors = {
+  INVALID_TITLE: '请在稿件开头用一级标题（# 标题）写 2 至 30 个字符，再重新选择稿件。',
+  PREVIEW_TOO_LARGE: '正文图片引用合计超过 20 MiB，请压缩配图后重新选择。',
   ACCOUNT_BUSY: '账号正在处理其他任务，请稍后重试。',
   ACCOUNT_MISMATCH: 'Ego 当前登录的头条号与账号绑定不一致。',
   AUTH_REQUIRED: '请在该账号绑定的 Ego Profile 重新登录。',
   IDENTITY_UNAVAILABLE: '暂时无法确认登录身份，请检查 Ego。',
   EGO_ACCOUNT_UNBOUND: '这个账号还没有绑定 Ego Profile。',
+  ACCOUNT_BINDING_CHANGED: '账号绑定已变化，请重新打开工作台。',
   EGO_NOT_INSTALLED: '请打开 Ego Lite 并检查本机 ego-browser。',
   MANUAL_VERIFICATION_REQUIRED: '请在 Ego 完成头条的安全验证后重试。',
   LIST_VIEW_UNVERIFIED: '头条草稿列表尚未完成加载，请重试。',
@@ -78,9 +85,21 @@ const shapes = {
   ],
   chevronLeft: [['path', { d: 'm14.5 6-6 6 6 6' }]],
   chevronRight: [['path', { d: 'm9.5 6 6 6-6 6' }]],
+  chevronDown: [['path', { d: 'm6 9 6 6 6-6' }]],
   user: [
     ['circle', { cx: 12, cy: 8, r: 4 }],
     ['path', { d: 'M4.5 20.5a7.5 7.5 0 0 1 15 0' }],
+  ],
+  chart: [
+    ['path', { d: 'M3 3v18h18' }],
+    ['path', { d: 'm19 9-5 5-4-4-3 3' }],
+  ],
+  sparkles: [
+    ['path', { d: 'm12 3 1.9 4.8L18.7 9l-3.8 3.5 1.1 5.2-4-2.6-4 2.6 1.1-5.2L5.3 9l4.8-1.2z' }],
+  ],
+  plus: [
+    ['path', { d: 'M5 12h14' }],
+    ['path', { d: 'M12 5v14' }],
   ],
 };
 
@@ -114,37 +133,135 @@ const articleLink = value => safeLink(value, /^https:\/\/www\.toutiao\.com\/(?:i
 
 async function request(path, payload) {
   const response = await fetch(path, payload === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    method: 'POST', ...(payload instanceof FormData ? { body: payload }
+      : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }),
   });
   const data = await response.json();
   if (!response.ok || data.success === false) {
-    throw new Error(errors[data.error_code] || data.message || '请求未完成，请稍后重试。');
+    const error = new Error(errors[data.error_code] || data.message || '请求未完成，请稍后重试。');
+    error.code = data.error_code;
+    throw error;
   }
   return data;
 }
 
-function AccountNav({ accounts, selected, select }) {
-  return h('aside', { class: 'sidebar' }, [
-    h('div', { class: 'brand' }, [
-      h('img', { class: 'brand-mark', src: '/logo.svg', width: 36, height: 36, alt: '' }),
-      h('span', { class: 'brand-copy' }, [
-        h('strong', '发稿工作台'),
-        h('small', 'Toutiao Ops'),
-      ]),
-    ]),
-    h('div', { class: 'side-head' }, [h('span', '头条号'), h('span', { class: 'side-count' }, String(accounts.length))]),
-    h('nav', { class: 'accounts', 'aria-label': '头条账号' }, accounts.map(account => h('button', {
-      key: account.account, type: 'button', class: ['account-option', { active: account.account === selected }],
-      'aria-current': account.account === selected ? 'true' : undefined, onClick: () => select(account.account),
-    }, [
-      h('span', { class: 'avatar', 'aria-hidden': 'true' }, account.display_name?.trim().at(0) || '号'),
-      h('strong', { class: 'account-name' }, accountName(account)),
-      h('span', { class: ['dot', { connected: account.ego_profile_bound }], title: account.ego_profile_bound ? 'Ego 已绑定' : 'Ego 未绑定' },
-        h('span', { class: 'sr-only' }, account.ego_profile_bound ? 'Ego 已绑定' : 'Ego 未绑定')),
-    ]))),
-    h('div', { class: 'side-foot' }, [icon('lock'), h('span', '草稿与队列数据仅存本机私有目录')]),
-  ]);
-}
+const Sidebar = {
+  props: {
+    accounts: { type: Array, required: true },
+    account: { type: Object, default: null },
+    selected: { type: String, required: true },
+    section: { type: String, required: true },
+    queueCount: { type: Number, default: 0 },
+    publishedCount: { type: Number, default: 0 },
+  },
+  emits: ['select', 'selectSection', 'showBinding'],
+  setup(props, { emit }) {
+    const switcherOpen = ref(false);
+
+    return () => {
+      const bound = props.account?.ego_profile_bound;
+      const currentName = props.account ? accountName(props.account) : '选择账号';
+      const avatarLetter = props.account?.display_name?.trim().at(0) || props.account?.account?.at(0) || '号';
+      const profile = profileLink(props.account?.profile_url);
+
+      const navItems = [
+        { id: 'drafts', label: '稿件工坊', iconName: 'draft', badge: props.queueCount },
+        { id: 'content', label: '作品资产', iconName: 'published', badge: props.publishedCount },
+        { id: 'analytics', label: '数据分析', iconName: 'chart' },
+        { id: 'inspiration', label: '选题灵感', iconName: 'sparkles' },
+      ];
+
+      return h('aside', { class: 'sidebar' }, [
+        h('div', { class: 'brand' }, [
+          h('img', { class: 'brand-mark', src: '/logo.svg', width: 34, height: 34, alt: '' }),
+          h('div', { class: 'brand-copy' }, [
+            h('strong', '发稿工作台'),
+            h('small', 'TOUTIAO OPS'),
+          ]),
+        ]),
+
+        h('div', { class: 'account-switcher-wrap' }, [
+          h('button', {
+            type: 'button',
+            class: ['account-switcher', { open: switcherOpen.value }],
+            'aria-label': '切换头条号',
+            'aria-expanded': switcherOpen.value ? 'true' : 'false',
+            onClick: () => { switcherOpen.value = !switcherOpen.value; },
+          }, [
+            h('span', { class: 'avatar', 'aria-hidden': 'true' }, avatarLetter),
+            h('div', { class: 'switcher-meta' }, [
+              h('span', { class: 'switcher-name' }, currentName),
+              h('span', { class: 'switcher-status' }, [
+                h('span', { class: ['dot', { connected: bound }] }),
+                bound ? 'Ego 已绑定' : 'Ego 未绑定',
+              ]),
+            ]),
+            icon('chevronDown', 'switcher-arrow'),
+          ]),
+
+          switcherOpen.value && h('div', { class: 'switcher-popover card' }, [
+            h('div', { class: 'switcher-popover-head' }, [
+              h('span', '我的头条号'),
+              h('span', { class: 'side-count' }, String(props.accounts.length)),
+            ]),
+            h('div', { class: 'switcher-accounts' }, props.accounts.map(acc => h('button', {
+              key: acc.account,
+              type: 'button',
+              class: ['switcher-account-row', { active: acc.account === props.selected }],
+              onClick: () => {
+                emit('select', acc.account);
+                switcherOpen.value = false;
+              },
+            }, [
+              h('span', { class: 'avatar small' }, acc.display_name?.trim().at(0) || '号'),
+              h('div', { class: 'switcher-row-meta' }, [
+                h('strong', { class: 'switcher-row-name' }, accountName(acc)),
+                h('small', { class: 'switcher-row-id' }, acc.user_id ? `ID: ${acc.user_id}` : acc.account),
+              ]),
+              h('span', { class: ['dot', { connected: acc.ego_profile_bound }] }),
+            ]))),
+            button([icon('plus'), '绑定新账号'], {
+              class: 'action secondary bind-account-button',
+              onClick: () => {
+                switcherOpen.value = false;
+                emit('showBinding');
+              },
+            }),
+          ]),
+        ]),
+
+        h('nav', { class: 'side-nav', 'aria-label': '主功能导航' }, navItems.map(item => h('button', {
+          key: item.id,
+          type: 'button',
+          class: ['side-nav-item', { active: props.section === item.id }],
+          'aria-current': props.section === item.id ? 'page' : undefined,
+          onClick: () => emit('selectSection', item.id),
+        }, [
+          icon(item.iconName),
+          h('span', { class: 'side-nav-text' }, item.label),
+          item.badge > 0 && h('span', { class: 'side-nav-badge' }, String(item.badge)),
+        ]))),
+
+        h('div', { class: 'side-foot' }, [
+          h('div', { class: 'side-foot-info' }, [
+            h('div', { class: 'side-foot-status' }, [
+              h('span', { class: ['dot', { connected: bound }] }),
+              h('span', bound ? 'Ego 连接就绪' : 'Ego 未连接'),
+            ]),
+            props.account?.user_id && h('span', { class: 'side-foot-id' }, `ID: ${props.account.user_id}`),
+          ]),
+          profile && h('a', {
+            class: 'side-foot-link',
+            href: profile,
+            target: '_blank',
+            rel: 'noreferrer',
+            title: '访问头条号主页',
+          }, [icon('external')]),
+        ]),
+      ]);
+    };
+  },
+};
 
 function copyButton(value, label, key, copied, copy) {
   const done = copied === key;
@@ -175,7 +292,7 @@ const CodexInstruction = {
       void props.copy(prompt, contentFile ? '已复制 Codex 存稿指令' : '已复制模板，粘贴后替换文稿路径', 'codex');
     }
 
-    return () => h('section', { class: 'card panel', 'aria-labelledby': 'codex-heading' }, [
+    return () => h('section', { class: 'codex-help', 'aria-labelledby': 'codex-heading' }, [
       h('h3', { id: 'codex-heading' }, '存稿指令'),
       h('p', { class: 'panel-desc' }, '把文稿路径写进指令，交给 Codex 走存稿流程。'),
       h('label', { class: 'path-field' }, [
@@ -192,36 +309,52 @@ const CodexInstruction = {
   },
 };
 
-function AccountHeading({ account, copy, copied, syncing, sync }) {
-  const bound = account.ego_profile_bound;
-  const profile = profileLink(account.profile_url);
+function WorkspaceHeading({ section, account, syncing, sync, showImport }) {
+  const sectionMeta = {
+    drafts: {
+      title: '稿件工坊',
+      desc: '管理本地发稿任务队列与头条草稿箱同步',
+    },
+    content: {
+      title: '作品资产',
+      desc: '浏览已同步作品、历史发文及在线发布状态',
+    },
+    analytics: {
+      title: '数据分析',
+      desc: '查看近期内容展现、阅读互动与粉丝收益表现',
+    },
+    inspiration: {
+      title: '选题灵感',
+      desc: '基于权威官方信源的办事选题与创作大纲库',
+    },
+  };
+  const current = sectionMeta[section] || sectionMeta.drafts;
+  const bound = !!account?.ego_profile_bound;
+
   return h('header', { class: 'page-head' }, [
     h('div', { class: 'head-titles' }, [
-      h('span', { class: ['status-pill', { off: !bound }] }, [
-        h('span', { class: ['dot', { connected: bound }] }),
-        bound ? 'Ego 已绑定' : 'Ego 未绑定',
+      h('div', { class: 'head-title-line' }, [
+        h('h1', current.title),
+        account && h('span', { class: 'account-tag' }, [
+          h('span', { class: ['dot', { connected: bound }] }),
+          accountName(account),
+        ]),
       ]),
-      h('h1', accountName(account)),
+      h('p', { class: 'head-meta' }, current.desc),
     ]),
-    h('div', { class: 'head-actions' }, [
-      button([icon(copied === 'account' ? 'check' : 'copy'), copied === 'account' ? '已复制账号信息' : '复制账号信息'], {
+    section === 'drafts' && h('div', { class: 'head-actions' }, [
+      button([icon('sync', syncing ? 'spinning' : ''), syncing ? '正在同步…' : '同步草稿箱'], {
         class: 'action secondary',
-        onClick: () => copy([
-          `昵称：${accountName(account)}`, `账号别名：${account.account}`,
-          account.user_id && `头条号数字 ID：${account.user_id}`, profile && `账号主页：${profile}`,
-        ].filter(Boolean).join('\n'), '已复制账号信息', 'account'),
-      }),
-      button([icon('sync', syncing ? 'spinning' : ''), syncing ? '正在同步…' : '立即同步'], {
-        class: 'action primary',
         disabled: syncing || !bound,
         title: bound ? undefined : '请先绑定 Ego Profile',
         onClick: () => sync(account.account),
       }),
+      button([icon('plus'), '导入新文稿'], { class: 'action primary', disabled: !bound, onClick: showImport }),
     ]),
   ]);
 }
 
-function AccountRail({ account, copy, copied }) {
+function AccountRail({ account, copy, copied, showDraftActions }) {
   const bound = account.ego_profile_bound;
   const profile = profileLink(account.profile_url);
   const metaItem = (label, value, key, action) => h('div', { class: 'meta-item' }, [
@@ -229,8 +362,8 @@ function AccountRail({ account, copy, copied }) {
     value && copyButton(value, action, key, copied, copy),
   ]);
   return h('aside', { class: 'rail' }, [
-    h('section', { class: 'card panel', 'aria-labelledby': 'identity-heading' }, [
-      h('h3', { id: 'identity-heading' }, '账号信息'),
+    h('details', { class: 'card panel' }, [
+      h('summary', '账号信息'),
       metaItem('账号别名', account.account, 'alias', '复制账号别名'),
       metaItem('数字 ID', account.user_id, 'uid', '复制数字 ID'),
       h('div', { class: 'meta-item' }, [
@@ -240,12 +373,23 @@ function AccountRail({ account, copy, copied }) {
           bound ? 'Ego 已绑定' : 'Ego 未绑定',
         ]),
       ]),
+      button([icon(copied === 'account' ? 'check' : 'copy'), copied === 'account' ? '已复制账号信息' : '复制账号信息'], {
+        class: 'action secondary',
+        onClick: () => copy([
+          `昵称：${accountName(account)}`, `账号别名：${account.account}`,
+          account.user_id && `头条号数字 ID：${account.user_id}`, profile && `账号主页：${profile}`,
+        ].filter(Boolean).join('\n'), '已复制账号信息', 'account'),
+      }),
       profile && h('a', { class: 'panel-link', href: profile, target: '_blank', rel: 'noreferrer' }, [
         '打开头条号主页', icon('external'),
       ]),
+      bound && h(AccountSession, { key: `${account.account}:${account.binding}`, account, request }),
     ]),
-    h(CodexInstruction, { account: account.account, copy, copied }),
-    h('p', { class: 'rail-note' }, [icon('lock'), h('span', '同步只读取草稿与已发布列表，写入止于草稿箱。')]),
+    showDraftActions && h('details', { class: 'card panel' }, [
+      h('summary', '通过 Codex 存稿'),
+      h(CodexInstruction, { account: account.account, copy, copied }),
+    ]),
+    showDraftActions && h('p', { class: 'rail-note' }, [icon('lock'), h('span', '同步只读取草稿与已发布列表，写入止于草稿箱。')]),
   ]);
 }
 
@@ -253,7 +397,14 @@ createApp({
   setup() {
     const accounts = ref([]);
     const selected = ref('');
-    const view = ref('drafts');
+    const section = ref('drafts');
+    const selectedWork = ref(null);
+    const bindingForm = ref(false);
+    const contentSnapshots = new Map();
+    const reportSnapshots = new Map();
+    const topicNotices = new Map();
+    const pendingReads = new Map();
+    const view = ref('queue');
     const query = ref('');
     const page = ref(1);
     const loading = ref(true);
@@ -264,6 +415,8 @@ createApp({
     const syncing = reactive(new Set());
     const syncErrors = reactive(new Map());
     const opening = ref('');
+    const importing = ref(false);
+    const reconciling = ref('');
     let toastTimer;
     let copiedTimer;
 
@@ -272,15 +425,28 @@ createApp({
       const data = account.value;
       if (!data) return [];
       if (view.value === 'drafts') return data.drafts?.rows || [];
-      if (view.value === 'published') return data.publications?.articles || [];
       return data.tasks || [];
     });
     const filtered = computed(() => list.value.filter(row => row.title.toLocaleLowerCase('zh-CN')
       .includes(query.value.trim().toLocaleLowerCase('zh-CN'))));
     const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / PAGE_SIZE)));
     const visible = computed(() => filtered.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE));
-    const activeSync = computed(() => view.value === 'drafts' ? account.value?.drafts
-      : view.value === 'published' ? account.value?.publications : null);
+    const activeSync = computed(() => view.value === 'drafts' ? account.value?.drafts : null);
+
+    function requestRead(path, payload) {
+      const alias = payload.account;
+      const queue = pendingReads.get(alias) || new Map();
+      const key = JSON.stringify([path, payload]);
+      if (queue.has(key)) return queue.get(key);
+      const tail = [...queue.values()].at(-1) || Promise.resolve();
+      const result = tail.catch(() => {}).then(() => request(path, payload)).finally(() => {
+        queue.delete(key);
+        if (!queue.size) pendingReads.delete(alias);
+      });
+      queue.set(key, result);
+      pendingReads.set(alias, queue);
+      return result;
+    }
 
     function inform(message, tone = 'ok') {
       notice.value = message;
@@ -314,21 +480,23 @@ createApp({
 
     function select(alias) {
       if (selected.value === alias) return;
+      importing.value = false;
       selected.value = alias;
+      selectedWork.value = null;
       query.value = '';
-      view.value = 'drafts';
+      view.value = accounts.value.find(item => item.account === alias)?.tasks?.length ? 'queue' : 'drafts';
       page.value = 1;
       copied.value = '';
       clearTimeout(copiedTimer);
     }
 
-    async function load() {
+    async function load(preferred) {
       loading.value = true;
       loadError.value = '';
       try {
         const data = await request('/api/workspace');
         accounts.value = data.accounts;
-        const first = data.accounts.find(item => item.ego_profile_bound) || data.accounts[0];
+        const first = data.accounts.find(item => item.account === preferred) || data.accounts.find(item => item.ego_profile_bound) || data.accounts[0];
         if (first) select(first.account);
       } catch { loadError.value = '无法读取工作台数据。请检查本机服务后重试。'; }
       finally { loading.value = false; }
@@ -344,6 +512,26 @@ createApp({
       finally { opening.value = ''; }
     }
 
+    function updateTask(row) {
+      const group = accounts.value.find(item => item.account === row.account);
+      if (group) group.tasks = [row, ...group.tasks.filter(item => item.id !== row.id)];
+    }
+
+    function openTask(task) {
+      if (!opening.value) return openDraft({ key: 'task:' + task.id });
+    }
+
+    async function reconcile(row) {
+      if (reconciling.value) return;
+      reconciling.value = row.id;
+      try {
+        const task = await request('/api/run-task', { account: row.account, id: row.id, binding: account.value.binding, reconcileOnly: true });
+        updateTask(task);
+        inform(task.verified ? '已有草稿核对通过' : task.message || '草稿仍待核对', task.verified ? 'ok' : 'warn');
+      } catch (error) { inform(error.message, 'warn'); }
+      finally { reconciling.value = ''; }
+    }
+
     onMounted(load);
     onUnmounted(() => { clearTimeout(toastTimer); clearTimeout(copiedTimer); });
     watch([view, query], () => { page.value = 1; });
@@ -351,13 +539,12 @@ createApp({
 
     function count(id) {
       if (id === 'drafts') return account.value?.drafts?.rows?.length;
-      if (id === 'published') return account.value?.publications?.total;
-      return account.value?.tasks?.length;
+      if (id === 'queue') return account.value?.tasks?.length;
+      return null;
     }
 
     function rowMeta(row) {
       if (view.value === 'drafts') return row.id ? `草稿 ID ${row.id}` : '草稿';
-      if (view.value === 'published') return row.date || '已发布';
       return [row.source_name, row.updated_at && formatTime(row.updated_at)].filter(Boolean).join(' · ') || '本地任务';
     }
 
@@ -370,26 +557,28 @@ createApp({
 
     function rowView(row, index) {
       const isDraft = view.value === 'drafts';
-      const isPublished = view.value === 'published';
-      const link = isPublished && articleLink(row.url);
       const rowKey = `${selected.value}:${row.key}`;
-      return h('li', { key: isDraft ? (row.can_open ? row.key : `${row.key}:${index}`) : row.id || link || index, class: 'record' }, [
+      return h('li', { key: isDraft ? (row.can_open ? row.key : `${row.key}:${index}`) : row.id || index, class: 'record' }, [
         h('span', { class: ['record-icon', `tone-${view.value}`], 'aria-hidden': 'true' },
-          icon(isDraft ? 'draft' : isPublished ? 'published' : 'queue')),
+          icon(isDraft ? 'draft' : 'queue')),
         h('div', { class: 'record-body' }, [
           h('strong', { class: 'record-title' }, row.title),
           h('small', { class: 'record-meta' }, rowMeta(row)),
         ]),
-        !isDraft && !isPublished && h('span', { class: ['chip', chipTone(row)], title: row.needs_attention ? '需要人工处理' : undefined },
+        !isDraft && h('span', { class: ['chip', chipTone(row)], title: row.needs_attention ? '需要人工处理' : undefined },
           stages[row.status] || row.status),
+        view.value === 'queue' && row.verified && button('打开已核对的草稿', {
+          class: 'row-action', disabled: !!opening.value, onClick: () => openTask(row),
+        }),
+        view.value === 'queue' && row.status === 'unverified' && button(reconciling.value === row.id ? '正在核对…' : '核对已有草稿', {
+          class: 'row-action', disabled: !!reconciling.value, onClick: () => reconcile(row),
+        }),
         isDraft && button(opening.value === rowKey ? '正在打开…' : ['在 Ego 打开', icon('external')], {
           class: 'row-action',
           disabled: !row.can_open || !!opening.value || syncing.has(selected.value),
           title: row.can_open ? undefined : '列表有同名草稿，无法唯一定位',
           onClick: () => openDraft(row),
         }),
-        link && h('a', { class: 'row-action', href: link, target: '_blank', rel: 'noreferrer' },
-          ['查看原文', icon('external')]),
       ]);
     }
 
@@ -405,36 +594,33 @@ createApp({
 
     function emptyState() {
       const isQueue = view.value === 'queue';
-      const bound = !!account.value.ego_profile_bound;
+      const bound = !!account.value?.ego_profile_bound;
       const keyword = query.value.trim();
       let title;
       let desc;
       let action = null;
       if (keyword) {
-        title = `没有匹配的${isQueue ? '任务' : '稿件'}`;
+        title = `没有匹配的${isQueue ? '任务' : '草稿'}`;
         desc = `标题中没有「${keyword}」，换个关键词试试。`;
         action = button('清除搜索', { class: 'action secondary', onClick: () => { query.value = ''; } });
       } else if (isQueue) {
-        title = '队列里还没有任务';
-        desc = '通过 CLI 或 Codex 提交的存稿任务会显示在这里。';
+        title = '发稿队列里还没有任务';
+        desc = '导入 Markdown 文稿即可预览排版并加入发稿队列。';
+        action = button([icon('draft'), '导入稿件'], { class: 'action primary', disabled: !bound, onClick: () => { importing.value = true; } });
       } else if (!bound) {
         title = '这个账号还没有绑定 Ego';
-        desc = '在终端为账号绑定 Ego Profile 后，即可同步头条草稿箱与已发布文章。';
+        desc = '在左侧为账号绑定 Ego Profile 后，即可同步头条草稿箱。';
       } else if (!activeSync.value?.synced_at) {
-        title = '还没有同步过';
-        desc = '点击「立即同步」，从 Ego 读取这个账号的头条草稿箱和已发布文章。';
+        title = '草稿箱尚未同步';
+        desc = '点击「立即同步」，从 Ego 读取这个账号的头条草稿箱。';
         action = button([icon('sync'), '立即同步'], { class: 'action primary', onClick: () => sync(selected.value) });
-      } else if (view.value === 'drafts') {
-        title = '草稿箱是空的';
-        desc = '在头条后台新建草稿后，回到这里同步即可看到。';
-        action = button([icon('sync'), '重新同步'], { class: 'action secondary', onClick: () => sync(selected.value) });
       } else {
-        title = '还没有已发布文章';
-        desc = '在头条正式发布的文章会在同步后出现在这里。';
+        title = '草稿箱是空的';
+        desc = '从本地导入第一篇文稿，即可自动保存至头条草稿箱。';
         action = button([icon('sync'), '重新同步'], { class: 'action secondary', onClick: () => sync(selected.value) });
       }
       return h('div', { class: 'empty-state' }, [
-        h('span', { class: 'empty-icon', 'aria-hidden': 'true' }, icon(keyword ? 'search' : isQueue ? 'queue' : 'inbox')),
+        h('span', { class: 'empty-icon', 'aria-hidden': 'true' }, icon(keyword ? 'search' : isQueue ? 'queue' : 'draft')),
         h('p', { class: 'empty-title' }, title),
         h('p', { class: 'empty-desc' }, desc),
         action && h('div', { class: 'empty-action' }, action),
@@ -494,8 +680,26 @@ createApp({
     }
 
     return () => h('div', { class: 'layout' }, [
-      h(AccountNav, { accounts: accounts.value, selected: selected.value, select }),
+      h(Sidebar, {
+        accounts: accounts.value,
+        account: account.value,
+        selected: selected.value,
+        section: section.value,
+        queueCount: account.value?.draft_queue?.queue?.length || 0,
+        publishedCount: account.value?.publications?.articles?.length || 0,
+        onSelect: select,
+        onSelectSection: id => {
+          if (id === 'analytics' && section.value !== id) selectedWork.value = null;
+          section.value = id;
+        },
+        onShowBinding: () => { bindingForm.value = true; },
+      }),
       h('main', { class: 'workspace' }, [
+        bindingForm.value && h(AccountBindPanel, { request, onClose: () => { bindingForm.value = false; }, onBound: async alias => {
+          bindingForm.value = false;
+          await load(alias);
+          if (!loadError.value) inform('头条号已绑定。');
+        } }),
         loading.value ? h('div', { class: 'boot', role: 'status' }, [h('span', { class: 'spinner' }), '正在读取本机账号…'])
           : loadError.value ? h('div', { class: 'card' }, [
             h('div', { class: 'empty-state standalone' }, [
@@ -505,16 +709,42 @@ createApp({
               h('div', { class: 'empty-action' }, button('重试', { class: 'action primary', onClick: load })),
             ]),
           ]) : account.value ? [
-            h(AccountHeading, { account: account.value, copy, copied: copied.value, syncing: syncing.has(selected.value), sync }),
-            h('div', { class: 'content-grid' }, [
-              records(),
-              h(AccountRail, { account: account.value, copy, copied: copied.value }),
+            h(WorkspaceHeading, {
+              section: section.value,
+              account: account.value,
+              syncing: syncing.has(selected.value),
+              sync,
+              showImport: () => { importing.value = true; },
+            }),
+            section.value === 'drafts' && importing.value && h(ImportPanel, { key: selected.value + account.value.binding, account: account.value, request, opening: opening.value,
+              onUpdateTask: updateTask, onOpenTask: openTask, onClose: task => {
+                importing.value = false;
+                if (task) { view.value = 'queue'; query.value = ''; page.value = 1; }
+              } }),
+            h('div', { class: ['content-grid', { 'single-column': section.value !== 'drafts' }] }, [
+              section.value === 'drafts' ? records() : section.value === 'content'
+                ? h(ContentPanel, { key: `${selected.value}:${account.value.binding}`, account: account.value, request: requestRead, snapshots: contentSnapshots,
+                  onDetail: work => {
+                    selectedWork.value = { binding: account.value.binding, item: work };
+                    section.value = 'analytics';
+                  } })
+                : h(ReportPanel, { key: `${section.value}:${selected.value}:${account.value.binding}`,
+                  account: account.value, request: requestRead, mode: section.value, snapshots: reportSnapshots, notices: topicNotices,
+                  work: section.value === 'analytics' && selectedWork.value?.binding === account.value.binding ? selectedWork.value.item : null,
+                  copy,
+                  onDraftTopic: topic => {
+                    section.value = 'drafts';
+                    importing.value = true;
+                    inform(`已复制选题「${topic.title}」大纲，请选择文稿文件。`);
+                  } }),
+              section.value === 'drafts' && h(AccountRail, { account: account.value, copy, copied: copied.value, showDraftActions: true }),
             ]),
           ] : h('div', { class: 'card' }, [
             h('div', { class: 'empty-state standalone' }, [
               h('span', { class: 'empty-icon', 'aria-hidden': 'true' }, icon('user')),
               h('p', { class: 'empty-title' }, '还没有头条号账号'),
-              h('p', { class: 'empty-desc' }, '先在本机绑定账号，再打开工作台。'),
+              h('p', { class: 'empty-desc' }, '绑定头条号后，可以同步稿件和查看作品。'),
+              !bindingForm.value && button('绑定账号', { class: 'action primary', onClick: () => { bindingForm.value = true; } }),
             ]),
           ]),
       ]),

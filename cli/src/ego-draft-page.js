@@ -1,5 +1,5 @@
 import { setTimeout as pause } from 'node:timers/promises';
-import { MP_HOME, IDENTITY_LINK, inspectIdentityLink, verifyIdentity } from './auth-guard.js';
+import { MP_HOME, IDENTITY_LINK, checkChallenge, inspectChallenge, inspectIdentityLink, notifyUser, verifyIdentity } from './auth-guard.js';
 import { legacyAutoCover, renderTextParagraphs } from './article-input.js';
 import { CONTENT_PAGE, contentSnapshot, digest, inspectContent, matchesSnapshot, recordId } from './article-records.js';
 import { addEgoVisualProof, egoMediaParams, egoMediaProof, insertEgoImage, matchesEgoMedia, readEgoMedia, renderEgoHtml, setEgoCover, setEgoImageCaption } from './ego-article-media.js';
@@ -19,16 +19,19 @@ const FOOTER = '.footer-draft-save .footer-tip-save';
 const EDITOR_SETTLE_MS = 20_000;
 const DRAFT_REOPEN_LIMIT = 3;
 
-async function checkChallenge(page) {
-  const state = await page.evaluate(() => {
-    const visible = element => element?.getBoundingClientRect().height > 0;
-    const challenge = [...document.querySelectorAll('iframe[src*="captcha"], [class*="captcha"], [role="dialog"]')]
-      .some(element => visible(element) && (element.matches('iframe[src*="captcha"], [class*="captcha"]') || /安全验证|完成验证/.test(element.innerText)));
-    return { challenge, login: /\/auth\/|login/.test(location.pathname) };
-  });
-  if (state.challenge) fail('MANUAL_VERIFICATION_REQUIRED', '头条要求人工完成安全验证');
-  if (state.login) fail('AUTH_REQUIRED', '请在该 Ego Profile 登录指定的头条号');
+export async function waitForEditorIdle(page, timeoutMs = 15000) {
+  if (typeof page?.waitForFunction !== 'function') return;
+  try {
+    await page.waitForFunction(selector => {
+      const el = typeof document !== 'undefined' ? document.querySelector(selector) : null;
+      if (!el) return true;
+      const text = el.textContent?.trim() || '';
+      return !text.includes('保存中');
+    }, FOOTER, { timeout: timeoutMs });
+  } catch { /* proceed if footer is missing or timed out */ }
 }
+
+export { checkChallenge, inspectChallenge, notifyUser };
 
 export async function verifyEgoIdentity(page, userId) {
   await page.goto(MP_HOME);
@@ -207,6 +210,7 @@ export class EgoDraftPage {
       await reopened.goto(`${EDITOR_URL}?pgc_id=${this.draftId}`);
       await checkChallenge(reopened);
       await this.measure('draft_reopen_wait', () => pause(EDITOR_SETTLE_MS));
+      await waitForEditorIdle(reopened);
       this.editorAction = 'verify_reopened_progress';
       await checkChallenge(reopened);
       const url = new URL(await reopened.url());
@@ -426,6 +430,7 @@ export class EgoDraftPage {
     }
     let sources = [];
     for (const [index, image] of input.images.entries()) {
+      await waitForEditorIdle(page);
       this.editorAction = `insert_image_${index + 1}`;
       await checkChallenge(page);
       snapshot = await editorSnapshot(page, stageHtml(index + 1, hasLinks));
@@ -441,16 +446,21 @@ export class EgoDraftPage {
           || !matchesSnapshot(await editorSnapshot(page, state.html), snapshot)) {
           fail('IMAGE_ORDER_CHANGED', `第 ${index + 1} 张图：插图位置或正文结构与原稿不一致`);
         }
-        await this.confirmSave(`image_${index + 1}`, expectation(snapshot, state.sources), true);
-        page = this.page;
         this.editorAction = `fill_caption_${index + 1}`;
         await checkChallenge(page);
-        await setEgoImageCaption(page, image, index);
+        if (image.caption) {
+          await setEgoImageCaption(page, image, index);
+        }
         sources = state.sources.map((source, i) => i === index ? { ...source, caption: image.caption } : source);
         await this.confirmSave(`caption_${index + 1}`, expectation(snapshot, sources), true);
         page = this.page;
+        await waitForEditorIdle(page);
+        if (index < input.images.length - 1) {
+          await pause(1000);
+        }
       });
     }
+    await waitForEditorIdle(page);
     this.editorAction = 'select_cover_mode';
     const beforeCover = await page.evaluate(readEgoMedia, params);
     const mode = await this.measure('cover', () => setEgoCover(page, input.egoCover, sources, step => { this.editorAction = step; }, beforeCover));
@@ -481,6 +491,7 @@ export class EgoDraftPage {
   async submit() {
     try {
       if (this.pendingSave) await this.confirmSave(this.pendingSave.stage, this.pendingSave.expected);
+      await waitForEditorIdle(this.page);
       this.keepEditorOpen = false;
     } finally { this.editing = false; }
   }

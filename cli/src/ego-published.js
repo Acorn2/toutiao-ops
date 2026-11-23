@@ -42,7 +42,10 @@ export function readPublishedList({ requirePublished, pageNumber = 1, previousUr
   const articles = cards.map(card => {
     const title = card.querySelector('.title-wrap a.title');
     const status = [...card.querySelectorAll('.abstruct .byte-tag')].some(tag => tag.textContent.trim() === '已发布');
-    return { title: title?.textContent.trim(), url: title?.href, date: card.querySelector('.create-time')?.textContent.trim(), status };
+    const cardText = card.innerText || '';
+    const reads = cardText.match(/(?:阅读|播放)(?:\s*量)?\s*([0-9,.]{1,16}\s*[万亿]?)/)?.[1] || null;
+    const comments = cardText.match(/评论(?:\s*数)?\s*([0-9,.]{1,16}\s*[万亿]?)/)?.[1] || null;
+    return { title: title?.textContent.trim(), url: title?.href, date: card.querySelector('.create-time')?.textContent.trim(), status, reads, comments };
   });
   if (requirePublished && articles.some(article => !article.status || !article.title || !article.url || previousUrls.includes(article.url))) return null;
   return { total, articles };
@@ -63,7 +66,8 @@ async function waitForFeed(page) {
   fail('PUBLISHED_LIST_UNAVAILABLE', '没有收到本次已发布列表的加载证据');
 }
 
-export async function readEgoPublications(page, expectedUserId) {
+export async function readEgoPublications(page, expectedUserId, options = {}) {
+  const { maxPages = Infinity, stopAtUrls = [], cachedArticles = [] } = options;
   const identity = await verifyEgoIdentity(page, expectedUserId);
   await page.goto(ARTICLES);
   try {
@@ -79,15 +83,36 @@ export async function readEgoPublications(page, expectedUserId) {
       if (!view) fail('PUBLISHED_LIST_UNAVAILABLE', '已发布列表尚未稳定');
       return view;
     }
-    const { total, articles: rows } = await currentPage(1, []);
-    for (let index = 2; index <= Math.ceil(total / PAGE_SIZE); index++) {
+    const first = await currentPage(1, []);
+    let { total } = first;
+    const rows = [...first.articles];
+    const stopSet = new Set(stopAtUrls.map(publishedArticleUrl).filter(Boolean));
+    const targetPages = Math.min(Math.ceil(total / PAGE_SIZE), maxPages);
+    for (let index = 2; index <= targetPages; index++) {
+      if (stopSet.size && rows.some(r => stopSet.has(publishedArticleUrl(r.url)))) break;
       await page.events();
       await page.click(NEXT, { label: `打开已发布文章第${index}页` });
       const view = await currentPage(index, rows);
-      if (view.total !== total) fail('PUBLISHED_LIST_UNAVAILABLE', '同步过程中已发布文章总数发生变化');
+      if (view.total !== total) total = view.total;
       rows.push(...view.articles);
     }
-    const articles = rows.map(({ title, url, date }) => ({ title: title.slice(0, 200), url: publishedArticleUrl(url), date: date?.slice(0, 30) }));
+    if (stopSet.size && rows.some(r => stopSet.has(publishedArticleUrl(r.url))) && Array.isArray(cachedArticles) && cachedArticles.length) {
+      const fetchedUrls = new Set(rows.map(r => publishedArticleUrl(r.url)).filter(Boolean));
+      for (const item of cachedArticles) {
+        const url = publishedArticleUrl(item.url);
+        if (url && !fetchedUrls.has(url)) {
+          rows.push(item);
+          fetchedUrls.add(url);
+        }
+      }
+    }
+    const articles = rows.map(({ title, url, date, reads, comments }) => ({
+      title: title.slice(0, 200),
+      url: publishedArticleUrl(url),
+      date: date?.slice(0, 30),
+      reads: reads || null,
+      comments: comments || null,
+    }));
     if (articles.some(article => !article.url) || new Set(articles.map(article => article.url)).size !== articles.length) {
       fail('PUBLISHED_LIST_UNAVAILABLE', '无法确认已发布文章的公开链接');
     }

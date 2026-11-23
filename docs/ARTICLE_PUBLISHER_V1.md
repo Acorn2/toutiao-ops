@@ -44,7 +44,7 @@ node index.js publish article --content-file ../examples/article-v1.md --dry-run
 
 Ego 使用头条编辑器的小标题样式渲染 Markdown 小标题。图片可放在正文段落中，建议单独成行。图片格式写作 `![图片描述](figs/example.png)`，替代文字进入图片下方的原生图片描述栏，空白时使用不带扩展名的文件名，最多 50 字。只要正文有配图，默认用第一张作为单图封面。已登记的稿件沿用原任务编号，已有三图草稿按原保存结果回查。所有正文配图按原顺序保留。表格等样式若被编辑器改动，回查结果标为待处理。图片上传和三图封面的实账号端到端验收见 [测试报告](TEST_REPORT.md)。
 
-Ego 逐张上传正文图，按页面状态等待图片插入正文。第三张正文图插入成功后暂停 20 秒，让编辑器有时间恢复响应。暂停结束后核对图片保存，再填写图注并继续处理。
+Ego 逐张上传正文图，按页面状态等待图片插入正文并填入图注后合并确认保存，避免高频并发触发平台 7050 保存冲突。每次操作前等待编辑器保存状态就绪，第三张正文图插入成功后暂停 20 秒，让编辑器有时间恢复响应。暂停结束后继续后续步骤。
 
 头条的预览请求带 `is_app_preview: 1`，Ego 将它排除在存稿回执之外。遇到 `7050` 时，如果已观察到同版本有更新的保存请求正在等待响应，Ego 最多给这些请求 3 秒收尾。收到符合顺序的成功回执后继续。当前版本仍未确认时，按已确认的草稿 ID 重开，等待 20 秒再核对已存进度。确认内容后才关闭前一个编辑页。已保存的内容直接沿用，确认为空的当前图注可以补填。每篇最多重开 3 次。进度不符、缺少草稿 ID 或达到上限时，任务标为待确认并交接编辑页。
 
@@ -65,12 +65,17 @@ node index.js auth list
 node index.js auth bind-ego --account banshi-youpu --profile-id '<A 的 Ego Profile ID>' --expect-user-id '<A 的头条号数字 ID>'
 node index.js auth bind-ego --account tamen-houlai --profile-id '<B 的 Ego Profile ID>' --expect-user-id '<B 的头条号数字 ID>'
 node index.js auth check --account banshi-youpu
+node index.js auth canary --account banshi-youpu
 node index.js auth check --account tamen-houlai
 ```
 
 不同 Ego Profile 的头条登录 Cookie 独立保存。同一个 Profile 的标签页共用登录态，适合只登录一个头条号。项目拒绝把同一 Profile 或同一头条号绑定到多个别名。每次编辑、等待保存和回查在该账号的同一个 Ego 任务空间完成，写入前与回查前都核对数字账号 ID。不同账号逐个运行，以避免原生粘贴并行占用系统剪贴板。
 
 每个别名存放于 `~/.toutiao-ops/accounts/<alias>/`。`meta.json` 记录头条数字 ID 和 Ego Profile ID，`operations` 保存防重复记录。Ego Profile 自己保存 Cookie。`auth logout` 会归档项目里的账号目录及其中的操作记录，Ego 登录继续由对应 Profile 管理。目录权限为 0700，元信息和操作记录权限为 0600。账号级互斥锁在 `~/.toutiao-ops/locks/<alias>.lock`。旧大小写冲突和残留锁需人工核查。
+
+- **锁状态诊断与安全自愈**：锁文件记录持有者 `pid`、`operation` 与时间戳。当操作被锁阻塞时，CLI 自动探测原进程存活状态。若检测到原进程已死（僵尸残留锁），提供明确的诊断提示。
+- **安全解锁命令**：运行 `node index.js auth unlock --account <alias>` 即可安全清理残留僵尸锁。若原进程仍在运行，系统会自动拦截以保护数据完整性；若确认原进程已失联挂死，可追加 `--force` 强制清除。
+- **无人值守自愈选项**：在自动化批量处理场景下，设置环境变量 `TOUTIAO_AUTO_HEAL_LOCKS=1`，可在遇到死亡进程的僵尸锁时自动回收接管。
 
 获得**真实草稿测试授权**后，先用一个账号和一篇测试稿。确认草稿能回查并重新打开，检查归属、正文、封面和图片顺序。后续可增加账号验证会话隔离。下面是供 Agent 使用的两种命令示例。
 
@@ -79,7 +84,7 @@ node index.js publish article --account banshi-youpu --title "草稿验收示例
 node index.js publish article --account tamen-houlai --content-file /absolute/path/article.md --cover /absolute/path/figs/cover.png --draft
 ```
 
-日常工作流止于草稿箱。需要发表时，由作者在后台打开已核对的草稿并审阅。
+日常草稿工作流交付核对过的草稿。需要正式发表时可由作者在后台发表，或由已获授权的调用方使用[原任务编号接入正式发表](DRAFT_API.md#正式发表)。
 
 验收记录至少包含：系统/Node/Ego 版本、仓库 commit 与本地 diff、脱敏命令、目标别名、后台实际结果、文章/草稿 ID、诊断路径及问题。不要用 CLI 输出代替后台检查。
 
@@ -98,7 +103,7 @@ node cli/index.js drafts open --sync
 
 普通 `drafts open` 从本地数据生成 HTML。加 `--sync` 时逐个核对 Ego 账号身份，沿「文章 → 已发布」分页只读同步标题、时间和公开链接，再打开同一份 HTML。已发布列表按后台返回的时间顺序保存。同步失败时保留上次成功快照并标记状态，换绑后清楚区分账号数据。
 
-`add` 本地校验并保留稿件版本与账号绑定。相同账号和版本重复登记返回原任务。纯文本文件可传 `--format text --title '标题'`。`run` 按登记顺序处理该账号的待存稿，遇到异常停止本次执行。处理完异常后，可用 `drafts run --account banshi-youpu --id '<任务编号>'` 单独处理。结果不明或中断的任务按编号运行时仅回查，账号绑定或源稿已变化时停止。
+`add` 本地校验并保留稿件版本与账号绑定。相同账号和版本重复登记返回原任务。纯文本文件可传 `--format text --title '标题'`。`run` 按登记顺序处理该账号的待存稿，遇到异常停止本次执行。处理完异常后，可用 `drafts run --account banshi-youpu --id '<任务编号>'`（或 `--task-id '<任务编号>'`）单独处理。结果不明或中断的任务按编号运行时仅回查，账号绑定或源稿已变化时停止。
 
 `open` 刷新 `~/.toutiao-ops/draft-queue/overview.html`，然后用 macOS 的默认浏览器打开。`overview` 刷新文件并返回所有账号和队列任务的 JSON。登记和执行也会刷新同一个总览文件。已绑定表示本地关联有效，在线登录态在运行时核对。总览只读取队列结果，过往由其他入口执行的记录仍见原操作记录。
 

@@ -1,6 +1,7 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { digest, mediaKey } from './article-records.js';
 import { validateImage } from './article-input.js';
+import { checkChallenge } from './auth-guard.js';
 import { fail } from './errors.js';
 
 const EDITOR = '.ProseMirror';
@@ -184,7 +185,9 @@ export async function insertEgoImage(page, image, index, position) {
         phase = 'insert';
         break;
       case 'login': fail('AUTH_REQUIRED', '请在该 Ego Profile 登录指定的头条号');
-      case 'challenge': fail('MANUAL_VERIFICATION_REQUIRED', '头条要求人工完成安全验证');
+      case 'challenge':
+        await checkChallenge(page);
+        break;
       case 'missing_editor': fail('IMAGE_POSITION_LOST', `第 ${index + 1} 张图：上传中未找到正文编辑器`);
       case 'failed':
       case 'extra': fail('IMAGE_UPLOAD_FAILED', `第 ${index + 1} 张图：上传失败或插入数量异常`);
