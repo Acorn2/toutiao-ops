@@ -19,6 +19,7 @@ article="/absolute/path/to/本次交稿/article.md"
 node "$cli" draft validate --content-file "$article"
 node "$cli" draft submit --account product-news --content-file "$article"
 node "$cli" draft reconcile --account product-news --task-id "<返回的任务编号>"
+node "$cli" draft resume --account product-news --task-id "<返回的任务编号>"
 ```
 
 | 命令 | 行为 |
@@ -26,15 +27,39 @@ node "$cli" draft reconcile --account product-news --task-id "<返回的任务�
 | `validate` | 可选的离线检查，返回标题与正文配图处数。无需账号，也不登记队列任务。 |
 | `submit` | 只处理本篇稿件。按账号、绑定及稿件签名去重，首次登记生成任务编号。执行时再次比对登记版本和账号身份。 |
 | `reconcile` | 通过指定账号和完整任务编号重开核对。仅查询平台，可更新本地核对记录，即使任务尚待首次存稿也不会新建草稿。 |
+| `resume` | 显式断点续传：核对线上原草稿与本地已确认 `checkpoint` 一致后，仅补齐剩余步骤并完成整稿回查。图文稿首次正文回执缺失时，只有草稿箱存在唯一同标题记录、正文与定稿粘贴版本一致且图片和封面均为空，才补记正文检查点后续传。 |
+
+### 批量按序存草稿（单窗口串行）
+
+多篇待存稿使用 `drafts run` 严格按序单窗口执行（前一篇关闭 Ego 会话并冷却后再进入下一篇）：
+
+```bash
+node "$cli" drafts run --account product-news \
+  --canary --continue-on-error --max-consecutive-failures 2 \
+  --delay-ms 15000 --jitter-ms 10000 --limit 10
+```
+
+- `--canary`：批次开始前先做只读选择器探活，不健康直接熔断。
+- `--continue-on-error`：单篇偶发异常时关闭该失败窗口（不堆积标签页）并继续下一篇；登录失效、安全验证、账号不匹配或连续失败达到 `--max-consecutive-failures` 时仍立即熔断。
+- `--delay-ms` / `--jitter-ms`：篇间基础冷却与随机抖动；返回结果附带 `summary` 汇总统计（含累计重开次数和触发原因）。
 
 ## 正式发表
 
 先取得 `draft_saved` 且 `verified: true` 的草稿回执。以其中的完整任务编号显式指定一篇已核对的稿件和目标头条号。
 
 ```bash
-node "$cli" publish submit --account account_b --expect-name "办事有谱" --task-id "<草稿任务编号>" --ai-assisted
-node "$cli" publish reconcile --account account_b --expect-name "办事有谱" --task-id "<草稿任务编号>"
+node "$cli" publish submit --account product-news --expect-name "<目标账号的当前显示名>" --task-id "<草稿任务编号>" --ai-assisted
+node "$cli" publish reconcile --account product-news --expect-name "<目标账号的当前显示名>" --task-id "<草稿任务编号>"
+# 若上次正式发布返回 7050（PUBLICATION_7050_UNCONFIRMED）可显式要求重试；CLI 必须先核全平台状态：
+node "$cli" publish submit --account product-news --expect-name "<目标账号的当前显示名>" --task-id "<草稿任务编号>" --ai-assisted --retry-transient
+# 批量按序单窗口正式发表（显式编号或按序选取已核对草稿）：
+node "$cli" publish batch --account product-news --expect-name "<目标账号的当前显示名>" \
+  --from-verified --limit 5 --ai-assisted --continue-on-error --delay-ms 30000 --jitter-ms 15000
 ```
+
+`node "$cli" publish receipts --account product-news` 读取本机已核实并与原草稿任务匹配的发表回执。该命令只读已有记录。已提交、审核中或仍待核实的稿件可通过原任务编号执行 `publish reconcile` 更新回执。
+
+批量发表使用 `--from-verified` 时，省略 `--limit` 默认最多选 5 篇。显式篇数须为正的安全整数，非法值返回 `INVALID_LIMIT`。正式发表遇到 `7050` 后，重试必须取得完整的已发布、审核中与未通过列表。查询失败、列表不完整或稿件身份有歧义时，保留原任务并返回 `unverified`；发现审核记录后只回查。
 
 正式发表回执包含账号、任务编号、状态和核对结果。`submitted` 表示平台确认受理，`published` 且 `verified: true` 才具有正式文章 ID、链接和后台时间。后台时间只显示到分钟时，按北京时间该分钟记录。发布使用 AI 生成的稿件时传 `--ai-assisted`，CLI 在确认发布前选择并核对平台作品声明。遇到 `unverified` 按同一个任务编号回查。账号或草稿发生变化、平台要求人工验证或页面控件无法确认时，保留原任务并报告错误。发表调度由调用方组织，本机工作台继续提供草稿管理。
 
@@ -75,3 +100,18 @@ v1 的公共字段见上例。标题、账号或任务编号尚未确定时对�
 - `EGO_ACCOUNT_UNBOUND`、`AUTH_REQUIRED`、`MANUAL_VERIFICATION_REQUIRED` 由账号使用者在本机处理。`DRAFT_BINDING_CHANGED` 或 `ACCOUNT_MISMATCH` 需核对目标账号。`DRAFT_JOB_NOT_FOUND` 需核对别名和编号。
 
 开发者可用本地隔离测试验证接入。现实平台的验收范围见[测试报告](TEST_REPORT.md)，旧命令和自定义封面等进阶参数见[长文章 CLI 说明](ARTICLE_PUBLISHER_V1.md)。
+
+### 失败时读取存稿进度
+
+新版 v1 失败回执可带 `progress`。WorkBuddy 可直接保存整份回执，工作台在任务行显示同一份中文说明。旧队列记录仍可按原编号回查。字段缺失表示缺少对应证据。
+
+| 字段 | 含义 |
+| --- | --- |
+| `stage`、`step` | 本次停止的阶段和具体动作，例如 `editor`、`fill_caption_2`。 |
+| `editing_started` | 工作流是否已进入可能触发自动保存的阶段，含同一任务先前记录的编辑。 |
+| `draft_id`、`last_confirmed` | 已确认的头条草稿编号和最近核实的保存步骤。编号按字符串读取。回查命令仍使用本地 `task_id`。 |
+| `save_stage` | 本次正在等待或重新核对的版本，例如 `caption_2`。 |
+| `readback`、`total_images` | 重开原稿实际读到的图片数、非空图注数、空图注序号（从 1 开始），以及原稿应有的图片总数。实际读到 0 张时会返回 0。 |
+| `previous_failure` | 只读回查时保留的上次存稿错误码、阶段和步骤，以及当时可确认的保存版本和重开结果。 |
+
+例如，`last_confirmed: "image_2"` 且 `readback.images: 1` 表示上次确认到第 2 张图，本次重开只读到 1 张。保留原任务和原稿，按缺失项处理。只有整稿回读通过才会返回 `draft_saved`、`verified: true` 和可用的 `draft_url`。

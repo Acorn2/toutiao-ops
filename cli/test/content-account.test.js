@@ -48,13 +48,23 @@ test('作品按激活的类型和状态读取，跨后台原生页输出 CLI 请
   assert.deepEqual(final.items.map(row => row.type), ['article', 'weitoutiao', 'video', 'article']);
 });
 
+test('正式发表的状态检查一次遍历所有后台原生页', async () => {
+  for (const status of ['reviewing', 'rejected']) {
+    const sdk = mockContentEgo();
+    const task = await sdk.taskSpace('fixture', { profileId: 'ego-a' });
+    const list = await readEgoContent(task.page('p1'), '100', { type: 'article', status, page: 1 });
+    assert.equal(list.items.length, list.total);
+    assert.equal(list.items.at(-1).title, 'ego-a 作品 3-4');
+  }
+});
+
 test('身份不符、旧筛选、忙碌列表、旧页或其他来源响应都不能形成作品结果', async () => {
   const sdk = mockContentEgo();
   const wrong = await worker.listContent(sdk, { profileId: 'ego-b', expectedUserId: '100', query: contentQuery() });
   assert.equal(wrong.error_code, 'ACCOUNT_MISMATCH');
   assert.ok(!sdk.calls.some(call => JSON.stringify(call).includes('/manage/content/')));
   const invalid = [{ staleFilter: true }, { stalePage: true }, { badFeed: true }, { staleFeed: true }, { badStatus: true }, { busy: true },
-    { wrongType: true }, { empty: true, emptyText: '加载失败' }];
+    { wrongType: true }, { empty: true, emptyText: '加载失败' }, { empty: true, displayedTotal: 1 }];
   for (const options of invalid) {
     const fixture = mockContentEgo(options);
     const task = await fixture.taskSpace('fixture', { profileId: 'ego-a' });

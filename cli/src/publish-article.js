@@ -1,3 +1,4 @@
+import { draftProgress } from './draft-progress.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fail } from './errors.js';
@@ -26,7 +27,9 @@ export async function publishArticle(options) {
     return await withEgoLock(() => runEgo('saveDraft', { opts, input }));
   } catch (error) {
     let uncertain = false;
-    try { uncertain = !!operationPath && !!readPrivateJson(operationPath); } catch { uncertain = true; }
-    return failureResult(opts, error, uncertain ? { status: 'unverified' } : {});
+    let entry;
+    try { entry = operationPath && readPrivateJson(operationPath); uncertain = !!entry; } catch { uncertain = true; }
+    return failureResult(opts, error, { ...(uncertain && { status: 'unverified' }),
+      progress: draftProgress(operationPath ? 'runtime' : 'input', entry) });
   }
 }

@@ -148,3 +148,124 @@ test('账号重新绑定或稿件版本变化后，在浏览器启动前停止',
   assert.equal(b.tasks[0].error_code, 'DRAFT_SOURCE_CHANGED');
   assert.equal(f.queue.overview().counts.needs_attention, 2);
 });
+
+test('批量按序存稿支持探活、篇间冷却、单篇异常控窗隔离以及致命错误/连续失败熔断', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'toutiao-batch-queue-'));
+  writePrivateJson(join(baseDir, 'accounts', 'account_a', 'meta.json'), { userId: '100', egoProfileId: 'ego-a' });
+  const makeFile = (name, title) => {
+    const file = join(baseDir, `${name}.md`);
+    writeFileSync(file, `# ${title}\n\n正文内容 ${name}。`);
+    return file;
+  };
+  const sleeps = [];
+  const execCalls = [];
+  let canaryHealthy = false;
+  let outcomes = [];
+  const queue = createDraftQueue({
+    baseDir,
+    sleep: async ms => { sleeps.push(ms); },
+    checkCanary: async () => ({ healthy: canaryHealthy, message: canaryHealthy ? 'ok' : '编辑器选择器异常' }),
+    publish: async opts => {
+      execCalls.push(opts);
+      const next = outcomes.shift();
+      return typeof next === 'function' ? next(opts) : next;
+    },
+  });
+  await queue.add({ account: 'account_a', contentFile: makeFile('p1', '批量稿一') });
+  await queue.add({ account: 'account_a', contentFile: makeFile('p2', '批量稿二') });
+  await queue.add({ account: 'account_a', contentFile: makeFile('p3', '批量稿三') });
+
+  // 1. Canary 不通过直接熔断，一篇都不执行
+  await assert.rejects(queue.run({ account: 'account_a', canary: true }), { code: 'CANARY_FAILED' });
+  assert.equal(execCalls.length, 0);
+
+  // 2. 开启 continueOnError + 冷却：第1篇成功，第2篇 7050 失败并透传 closeOnFailure，第3篇继续成功
+  canaryHealthy = true;
+  outcomes = [
+    { ...verified('account_a'), article_id: '9101', url: 'https://mp.toutiao.com/profile_v4/graphic/publish?pgc_id=9101', draft_reopens: 1, recovery_reasons: [{ stage: 'image_1', reason: 'DRAFT_SAVE_7050_UNCONFIRMED' }] },
+    { success: false, status: 'unverified', error_code: 'DRAFT_SAVE_7050_UNCONFIRMED', draft_reopens: 3, message: '7050 重开超限' },
+    { ...verified('account_a'), article_id: '9103', url: 'https://mp.toutiao.com/profile_v4/graphic/publish?pgc_id=9103' },
+  ];
+  const res = await queue.run({ account: 'account_a', canary: true, continueOnError: true, delayMs: 500, maxConsecutiveFailures: 2 });
+  assert.equal(res.summary.total, 3);
+  assert.equal(res.summary.processed, 3);
+  assert.equal(res.summary.verified, 2);
+  assert.equal(res.summary.unverified, 1);
+  assert.equal(res.summary.skipped, 0);
+  assert.equal(res.summary.total_reopens, 4);
+  assert.deepEqual(sleeps, [500, 500]);
+  assert.ok(execCalls.every(c => c.closeOnFailure === true));
+
+  // 3. 致命账号级错误（AUTH_REQUIRED）即使开启 continueOnError 也立刻熔断
+  await queue.add({ account: 'account_a', contentFile: makeFile('p4', '批量稿四') });
+  await queue.add({ account: 'account_a', contentFile: makeFile('p5', '批量稿五') });
+  outcomes = [
+    { success: false, status: 'failed', error_code: 'AUTH_REQUIRED', message: '登录失效' },
+    verified('account_a'),
+  ];
+  const fatal = await queue.run({ account: 'account_a', continueOnError: true });
+  assert.equal(fatal.summary.processed, 1);
+  assert.equal(fatal.summary.skipped, 1);
+  assert.equal(fatal.summary.stopped_reason, 'FATAL_AUTH_REQUIRED');
+
+  // 4. 连续失败达到阈值触发熔断
+  await queue.add({ account: 'account_a', contentFile: makeFile('p6', '批量稿六') });
+  await queue.add({ account: 'account_a', contentFile: makeFile('p7', '批量稿七') });
+  outcomes = [
+    { success: false, status: 'unverified', error_code: 'DRAFT_SAVE_7050_UNCONFIRMED' },
+    { success: false, status: 'unverified', error_code: 'SUBMISSION_UNCONFIRMED' },
+    verified('account_a'),
+  ];
+  const breaker = await queue.run({ account: 'account_a', continueOnError: true, maxConsecutiveFailures: 2 });
+  assert.equal(breaker.summary.processed, 2);
+  assert.equal(breaker.summary.skipped, 1);
+  assert.equal(breaker.summary.stopped_reason, 'CIRCUIT_BREAKER_CONSECUTIVE_FAILURES');
+});
+
+test('resume 失败后仍保留首次写失败 initial_failure 与 media_failure，后续 reconcile 不丢失首因', async () => {
+  const outcomes = [
+    {
+      success: false, status: 'unverified', error_code: 'IMAGE_UPLOAD_PANEL_FAILED',
+      message: '第 1 张图：上传面板报错',
+      progress: {
+        stage: 'editor', step: 'insert_image_1', editing_started: true,
+        draft_id: '7600000000000000111', last_confirmed: 'links', total_images: 2,
+        media_failure: { index: 1, phase: 'upload', branch: 'panel_upload_failed' },
+      },
+    },
+    {
+      success: false, status: 'unverified', error_code: 'DRAFT_RESUME_OPEN_FAILED',
+      message: '打开原草稿失败',
+      progress: { stage: 'editor', step: 'resume_open_draft', editing_started: true },
+    },
+    {
+      success: false, status: 'unverified', error_code: 'RECONCILIATION_REQUIRED',
+      message: '已重开草稿，读到 0/2 张正文图。',
+      progress: {
+        stage: 'reconcile', step: 'verify_list_record', editing_started: true,
+        draft_id: '7600000000000000111', last_confirmed: 'links', checkpoint_matches: true,
+        total_images: 2, readback: { images: 0, filled_captions: 0, empty_caption_positions: [] },
+      },
+    },
+  ];
+  const f = fixture(async () => outcomes.shift());
+  const { task } = await f.queue.add({ account: 'account_a', contentFile: f.makeFile('resume-fail', '# 续传首因保留\n\n正文。') });
+  const first = await f.queue.run({ account: 'account_a', id: task.id });
+  assert.equal(first.tasks[0].error_code, 'IMAGE_UPLOAD_PANEL_FAILED');
+
+  const resumed = await f.queue.run({ account: 'account_a', id: task.id, resume: true });
+  assert.equal(resumed.tasks[0].error_code, 'DRAFT_RESUME_OPEN_FAILED');
+  assert.equal(resumed.tasks[0].progress.draft_id, '7600000000000000111');
+  assert.equal(resumed.tasks[0].progress.last_confirmed, 'links');
+  assert.deepEqual(resumed.tasks[0].progress.initial_failure, {
+    stage: 'editor', step: 'insert_image_1', error_code: 'IMAGE_UPLOAD_PANEL_FAILED',
+    media_failure: { index: 1, phase: 'upload', branch: 'panel_upload_failed' },
+  });
+
+  const reconciled = await f.queue.run({ account: 'account_a', id: task.id, reconcileOnly: true });
+  assert.equal(reconciled.tasks[0].progress.checkpoint_matches, true);
+  assert.equal(reconciled.tasks[0].progress.previous_failure.error_code, 'DRAFT_RESUME_OPEN_FAILED');
+  assert.equal(reconciled.tasks[0].progress.initial_failure.error_code, 'IMAGE_UPLOAD_PANEL_FAILED');
+  assert.equal(reconciled.tasks[0].progress.initial_failure.media_failure.branch, 'panel_upload_failed');
+  assert.match(reconciled.tasks[0].message, /首次失败停在.*IMAGE_UPLOAD_PANEL_FAILED（panel_upload_failed）/);
+});

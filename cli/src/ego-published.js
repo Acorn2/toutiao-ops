@@ -33,7 +33,7 @@ export function readPublishedList({ requirePublished, pageNumber = 1, previousUr
   const activePage = Number(wrapper.querySelector('.byte-pagination-item-active')?.textContent.trim() || 1);
   if (activePage !== pageNumber) return null;
   if (!cards.length && visible(empty) && /^暂无(?:文章|内容|作品|数据)$/.test(empty.innerText.trim()) && pageNumber === 1) {
-    return { total: 0, articles: [] };
+    return !count || Number(count[1]) === 0 ? { total: 0, articles: [] } : null;
   }
   const pageSize = 10;
   const total = Number(count?.[1]);
@@ -67,7 +67,7 @@ async function waitForFeed(page) {
 }
 
 export async function readEgoPublications(page, expectedUserId, options = {}) {
-  const { maxPages = Infinity, stopAtUrls = [], cachedArticles = [] } = options;
+  const { maxPages = Infinity, stopAtUrls = [], cachedArticles = [], requireStableTotal = false } = options;
   const identity = await verifyEgoIdentity(page, expectedUserId);
   await page.goto(ARTICLES);
   try {
@@ -93,7 +93,8 @@ export async function readEgoPublications(page, expectedUserId, options = {}) {
       await page.events();
       await page.click(NEXT, { label: `打开已发布文章第${index}页` });
       const view = await currentPage(index, rows);
-      if (view.total !== total) total = view.total;
+      if (requireStableTotal && view.total !== total) fail('PUBLISHED_LIST_UNAVAILABLE', '翻页时已发布作品总数变化，请重新回查');
+      total = view.total;
       rows.push(...view.articles);
     }
     if (stopSet.size && rows.some(r => stopSet.has(publishedArticleUrl(r.url))) && Array.isArray(cachedArticles) && cachedArticles.length) {

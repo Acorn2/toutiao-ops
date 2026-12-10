@@ -143,3 +143,29 @@ test('首次调用已提交但尚未回执时并发投递可取回编号且不�
   assert.equal(f.events().filter(event => event === 'edit').length, 1);
   assert.equal(f.events().filter(event => event === 'save').length, 1);
 });
+
+test('WorkBuddy 存稿与回查回执保留首次失败步骤、原稿 ID 和分步进度', t => {
+  const f = fixture(t);
+  f.bind();
+  const early = f.invoke(f.submit, 1, { DRAFT_TEST_IDENTITY: 'fail' });
+  assert.equal(early.error_code, 'OPERATION_FAILED');
+  assert.deepEqual(early.progress, { stage: 'identity', step: 'verify_identity', editing_started: false, total_images: 1 });
+  const partial = f.invoke(f.submit, 2, { DRAFT_TEST_CAPTION: 'fail' });
+  assert.equal(partial.task_id, early.task_id);
+  assert.equal(partial.draft_url, null);
+  assert.deepEqual(partial.progress, { stage: 'editor', step: 'fill_caption_1', editing_started: true,
+    draft_id: '137', last_confirmed: 'image_1', total_images: 1 });
+  for (let i = 0; i < 2; i++) {
+    const lookup = f.invoke(f.reconcile(partial.task_id), 2, { DRAFT_TEST_IDENTITY: 'fail' });
+    assert.equal(lookup.progress.stage, 'identity');
+    assert.equal(lookup.progress.draft_id, '137');
+    assert.equal(lookup.progress.last_confirmed, 'image_1');
+    assert.deepEqual(lookup.progress.previous_failure, { stage: 'editor', step: 'fill_caption_1', error_code: 'OPERATION_FAILED' });
+    assert.match(lookup.message, /上次确认已存第 1 张图/);
+    assert.doesNotMatch(JSON.stringify(lookup), /unclassified SDK exception/);
+    const [row] = f.invoke(['drafts', 'overview'], 0).accounts[0].tasks;
+    assert.deepEqual(row.progress, lookup.progress);
+    assert.equal(row.message, lookup.message);
+  }
+  assert.equal(f.events().filter(event => event === 'edit').length, 1);
+});

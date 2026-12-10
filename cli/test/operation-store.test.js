@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, statSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, statSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
 import { openOperationAt } from '../src/operation-store.js';
 import { acquireAccountLock, releaseAccountLock, isProcessAlive } from '../src/account-lock.js';
 import { getAccountDir } from '../src/account-store.js';
@@ -123,4 +124,66 @@ test('releaseAccountLock 支持安全释放无进程、僵尸进程与强制释�
   assert.equal(liveRes.released, true);
   assert.equal(liveRes.forced, true);
   assert.equal(existsSync(liveLock), false);
+});
+
+test('两个进程并发回收同一残留锁，只有一个取得账号写权限', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'toutiao-contenders-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const locks = join(dir, 'locks');
+  mkdirSync(locks);
+  const lockPath = join(locks, 'news.lock');
+  writeFileSync(lockPath, JSON.stringify({ pid: 9999999 }));
+  // Widen the interval between observing the dead owner and attempting recovery.
+  const worker = join(dir, 'contender.mjs');
+  writeFileSync(worker, `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const read = fs.readFileSync;
+    fs.readFileSync = function(path, ...args) {
+      const value = read.call(this, path, ...args);
+      if (path === ${JSON.stringify(lockPath)} && String(value).includes('9999999')) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.argv[2]));
+      }
+      return value;
+    };
+    syncBuiltinESMExports();
+    const { acquireAccountLock } = await import(${JSON.stringify(new URL('../src/account-lock.js', import.meta.url).href)});
+    process.send('ready');
+    process.once('message', () => {
+      try {
+        const release = acquireAccountLock('news', 'article', ${JSON.stringify(dir)}, { autoHeal: true });
+        process.once('message', () => { release(); process.disconnect(); });
+        process.send('acquired');
+      } catch (e) { process.send(e.code); process.disconnect(); }
+    });
+  `);
+  const children = [fork(worker, ['150']), fork(worker, ['400'])];
+  const exits = children.map(child => once(child, 'exit'));
+  t.after(async () => { for (const child of children) if (child.exitCode === null) child.kill(); await Promise.all(exits); });
+  await Promise.all(children.map(child => once(child, 'message')));
+  const responses = children.map(child => once(child, 'message'));
+  children.forEach(child => child.send('acquire'));
+  const results = (await Promise.all(responses)).map(([status]) => status);
+  assert.deepEqual([...results].sort(), ['ACCOUNT_BUSY', 'acquired']);
+  const owner = children[results.indexOf('acquired')];
+  assert.equal(JSON.parse(readFileSync(lockPath)).pid, owner.pid);
+  owner.send('release');
+  await Promise.all(exits);
+  assert.equal(existsSync(lockPath), false);
+});
+
+test('强制更替后旧句柄关闭保留新账号锁与文章锁', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'toutiao-replaced-'));
+  try {
+    const ops = join(dir, 'accounts', 'news', 'operations');
+    const old = acquireAccountLock('news', 'article', dir);
+    const oldArticle = openOperationAt(ops, 'a'.repeat(64));
+    releaseAccountLock('news', { force: true }, dir);
+    const current = acquireAccountLock('news', 'article', dir);
+    const currentArticle = openOperationAt(ops, 'b'.repeat(64));
+    oldArticle.close(); old();
+    assert.ok(existsSync(join(dir, 'locks', 'news.lock')));
+    assert.ok(existsSync(join(ops, 'article.lock')));
+    currentArticle.close(); current();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

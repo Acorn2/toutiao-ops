@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { lookupPublications } from '../src/ego-publication.js';
 import { canaryCheck, checkProfile, listPublications } from '../src/ego-worker.js';
 
 test('Ego 核对会话只打开指定的 Profile，每个 Profile 单独校验头条号 ID', async () => {
@@ -103,6 +104,12 @@ test('Ego 作品同步在总数波动时自适应并在遇到已有快照时增�
   assert.equal(res1.total, 26);
   assert.equal(res1.articles.length, 26);
 
+  // 正式发表依赖完整清单排重。即使同步快照可以展示，翻页时计数变化也应阻断。
+  current = 0;
+  total = 25;
+  const task = await sdk.taskSpace();
+  await assert.rejects(lookupPublications(task.page('p1'), '100', undefined), { code: 'PUBLISHED_LIST_UNAVAILABLE' });
+
   // 2. 测试增量停止与历史合并
   current = 0;
   const cached = [
@@ -120,16 +127,19 @@ test('Ego 作品同步在总数波动时自适应并在遇到已有快照时增�
   assert.ok(res2.articles.some(a => a.url === 'https://www.toutiao.com/item/999/'));
 });
 
-test('canaryCheck 线上关键选择器检测：全部健康与部分失效覆盖', async () => {
+test('canaryCheck 线上关键选择器检测：等待 SPA 挂载、校对真实作品管理路径并覆盖健康与失效', async () => {
   const makeMockPage = healthy => {
     let currentUrl = '';
+    const waited = [];
     return {
+      waited,
       goto: async url => { currentUrl = url; },
-      waitForSelector: async () => {},
+      waitForSelector: async selector => { waited.push({ url: currentUrl, selector }); },
       evaluate: async (fn, args) => {
         if (fn.name === 'inspectIdentityLink') return { userId: '100', username: '测试号' };
+        if (fn.toString().includes('iframe[src*="captcha"]')) return { challenge: false, login: false };
         if (currentUrl.includes('manage/draft')) {
-          return { menu: true, scope: true, has_list_or_empty: true };
+          return { menu: true, scope: true, has_list_or_empty: true, pathname: '/profile_v4/manage/draft' };
         }
         if (currentUrl.includes('graphic/publish')) {
           return {
@@ -138,18 +148,20 @@ test('canaryCheck 线上关键选择器检测：全部健康与部分失效覆�
             footer: true,
             image_tool: true,
             cover_radio: true,
+            pathname: '/profile_v4/graphic/publish',
           };
         }
-        if (currentUrl.includes('content-manage')) {
-          return { tabs: true, container: true };
+        if (currentUrl.includes('manage/content/all')) {
+          return { tabs: true, container: true, pathname: '/profile_v4/manage/content/all' };
         }
         return args ? { userId: '100', username: '测试号' } : { challenge: false, login: false };
       },
     };
   };
 
+  const healthyPage = makeMockPage(true);
   const sdkHealthy = {
-    taskSpace: async () => ({ page: () => makeMockPage(true), finish: async () => {} }),
+    taskSpace: async () => ({ page: () => healthyPage, finish: async () => {} }),
   };
   const healthyRes = await canaryCheck(sdkHealthy, { profileId: 'Default', expectedUserId: '100' });
   assert.equal(healthyRes.success, true);
@@ -158,6 +170,9 @@ test('canaryCheck 线上关键选择器检测：全部健康与部分失效覆�
   assert.equal(healthyRes.canary.editor.healthy, true);
   assert.equal(healthyRes.canary.draft_box.healthy, true);
   assert.equal(healthyRes.canary.content_list.healthy, true);
+  assert.ok(healthyPage.waited.some(w => w.url.includes('manage/draft') && w.selector.includes('draft-page')));
+  assert.ok(healthyPage.waited.some(w => w.url.includes('graphic/publish') && w.selector.includes('ProseMirror')));
+  assert.ok(healthyPage.waited.some(w => w.url.includes('manage/content/all') && w.selector.includes('all-content')));
 
   const sdkUnhealthy = {
     taskSpace: async () => ({ page: () => makeMockPage(false), finish: async () => {} }),

@@ -1,5 +1,5 @@
 import { setTimeout as pause } from 'node:timers/promises';
-import { checkChallenge } from './ego-draft-page.js';
+import { checkChallenge, waitForEditorResponsive } from './ego-draft-page.js';
 import { parseJson } from './ego-draft-save.js';
 import { readEgoPublications } from './ego-published.js';
 import { recordId } from './article-records.js';
@@ -9,6 +9,15 @@ const endpoint = 'https://mp.toutiao.com/mp/agw/article/publish';
 const footer = '.garr-footer-publish-content button';
 const editorPath = '/profile_v4/graphic/publish';
 const digits = value => /^[1-9]\d+$/.test(String(value ?? ''));
+const CONFIRM_BUTTON_TIMEOUT_MS = 20_000;
+const SUBMISSION_RESPONSE_TIMEOUT_MS = 25_000;
+
+function isTestRuntime() {
+  return process.env.NODE_ENV === 'test'
+    || process.env.npm_lifecycle_event === 'test'
+    || Boolean(process.env.NODE_TEST_CONTEXT)
+    || process.execArgv.some(arg => arg === '--test' || arg.startsWith('--test-'));
+}
 
 function footerButton({ label, path }) {
   if (location.origin !== 'https://mp.toutiao.com' || location.pathname !== path) return false;
@@ -62,7 +71,7 @@ async function startObserving(page) {
 
 async function submissionResponse(page, id, title) {
   const requests = new Map();
-  const deadline = Date.now() + 13000;
+  const deadline = Date.now() + SUBMISSION_RESPONSE_TIMEOUT_MS;
   const payload = async (method, requestId) => {
     const receipt = await page.cdp(method, { requestId }, { timeout: 2000 }).catch(() => null);
     return receipt?.result ?? receipt;
@@ -91,19 +100,21 @@ async function submissionResponse(page, id, title) {
   return null;
 }
 
-export async function confirmEgoPublication(page, { id, title, beforeClick, aiAssisted = false }) {
+export async function confirmEgoPublication(page, { id, title, beforeClick, aiAssisted = false, waitResponsive = !isTestRuntime() }) {
   await checkChallenge(page);
+  if (waitResponsive) await waitForEditorResponsive(page, { quietMs: 600, timeoutMs: 15000 });
   const preview = { label: '预览并发布', path: editorPath };
   if (!await page.evaluate(footerButton, preview)) fail('PUBLISH_PREVIEW_UNAVAILABLE', '当前编辑器无可确认的预览并发布按钮');
   const marked = aiAssisted && await markAiDeclaration(page);
   await page.click(`${footer}:text-is("预览并发布")`, { label: '预览已核对的头条稿件' });
   const confirm = { label: '确认发布', path: editorPath };
-  try { await page.waitForFunction(footerButton, confirm, { timeout: 10000 }); }
+  try { await page.waitForFunction(footerButton, confirm, { timeout: CONFIRM_BUTTON_TIMEOUT_MS }); }
   catch {
     await checkChallenge(page);
     fail('PUBLISH_CONFIRM_UNAVAILABLE', '未出现已验证的确认发布按钮，请检查预览页提示');
   }
   await checkChallenge(page);
+  if (waitResponsive) await waitForEditorResponsive(page, { quietMs: 500, timeoutMs: 10000 });
   if (aiAssisted) {
     const visibleField = await page.evaluate(aiDeclarationState);
     if (visibleField ? !await markAiDeclaration(page) : !marked) {
@@ -138,8 +149,8 @@ export function publicationTime(value, submittedAt, now = Date.now()) {
 }
 
 export async function lookupPublications(page, userId, expectedName) {
-  const list = await readEgoPublications(page, userId);
+  const list = await readEgoPublications(page, userId, { requireStableTotal: true });
   if (list.display_name !== expectedName) fail('PUBLISH_ACCOUNT_NAME_MISMATCH', '头条号显示名与定时任务配置不一致');
-  if (list.error_code || !Array.isArray(list.articles)) fail('PUBLISHED_LIST_UNAVAILABLE', '未取得该账号已发布文章列表');
+  if (list.error_code || !Array.isArray(list.articles) || list.total !== list.articles.length) fail('PUBLISHED_LIST_UNAVAILABLE', '未取得该账号已发布文章列表');
   return list.articles;
 }

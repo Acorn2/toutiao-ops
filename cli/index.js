@@ -108,10 +108,11 @@ for (const [action, description] of [
   ['validate', '离线校验 Markdown 和配图'],
   ['submit', '登记、保存并核对本篇草稿'],
   ['reconcile', '按任务编号只读回查草稿'],
+  ['resume', '按任务编号从已确认检查点断点续传补齐草稿'],
 ]) {
   const command = draft.command(action).description(description)
     .option('--account <alias>', '指定目标账号', parseAccount);
-  if (action === 'reconcile') command.requiredOption('--task-id <uuid>', '原任务编号');
+  if (action === 'reconcile' || action === 'resume') command.requiredOption('--task-id <uuid>', '原任务编号');
   else command.requiredOption('--content-file <path>', 'UTF-8 Markdown 稿件绝对路径');
   command.action((opts, cmd) => run(options => draftAction(action, options), opts, cmd));
 }
@@ -119,7 +120,7 @@ for (const [action, description] of [
 const drafts = program.command('drafts').description('登记待发稿、存草稿与查看总览');
 for (const [name, description] of [
   ['add', '登记一篇稿件的待存草稿任务'],
-  ['run', '依次处理指定账号的待存草稿任务'],
+  ['run', '按序串行处理指定账号的待存草稿任务'],
   ['overview', '刷新离线发稿总览 HTML 并输出 JSON'],
   ['open', '刷新总览并在系统默认浏览器打开'],
 ]) {
@@ -128,7 +129,16 @@ for (const [name, description] of [
   if (needsAccount) command.option('--account <alias>', '显式指定目标账号', parseAccount);
   if (name === 'add') command.requiredOption('--content-file <path>', 'UTF-8 稿件路径')
     .option('--title <text>', '标题；默认读取 Markdown 开头 H1').option('--format <format>', 'markdown / text', 'markdown');
-  if (name === 'run') command.option('--id <uuid>', '处理或回查指定任务').option('--task-id <uuid>', '任务编号别名（同 --id）');
+  if (name === 'run') command
+    .option('--id <uuid>', '处理或回查指定任务')
+    .option('--task-id <uuid>', '任务编号别名（同 --id）')
+    .option('--resume', '配合 --id/--task-id 从已确认检查点断点续传补齐草稿')
+    .option('--continue-on-error', '批量按序模式：单篇偶发异常关闭窗口并继续下一篇（账号/风控异常仍熔断）')
+    .option('--max-consecutive-failures <number>', '连续失败触发熔断的阈值（默认 2）', '2')
+    .option('--delay-ms <ms>', '篇间基础冷却毫秒数（默认 0）', '0')
+    .option('--jitter-ms <ms>', '篇间随机抖动毫秒数（默认 0）', '0')
+    .option('--limit <number>', '本次按序最多处理的待存稿篇数')
+    .option('--canary', '批量执行前先检测线上关键页面选择器健康度');
   if (name === 'open') command.option('--sync', '只读刷新 Ego 账号昵称并逐页同步已发布文章');
   command.action(async (opts, cmd) => run(async options => {
     if (needsAccount && !options.account) fail('ACCOUNT_REQUIRED', '稿件操作必须显式指定账号');
@@ -176,12 +186,39 @@ for (const [name, description] of [
     .requiredOption('--expect-name <name>', '目标头条号当前显示名')
     .requiredOption('--task-id <uuid>', '已核对的草稿任务编号')
     .option('--result-file <path>', '将脱敏结果写入新文件');
-  if (name === 'submit') command.option('--ai-assisted', '使用头条平台的 AI 内容声明');
+  if (name === 'submit') command
+    .option('--ai-assisted', '使用头条平台的 AI 内容声明')
+    .option('--retry-transient', '当上次提交遇到 7050 且平台确认未受理时，显式允许重试提交');
   command.action((opts, cmd) => run(async options => {
     const { publicationAction } = await import('./src/publication-action.js');
     return publicationAction(name, options);
   }, opts, cmd));
 }
+
+publish.command('receipts').description('读取本机已核实的发表回执').allowExcessArguments(false)
+  .option('--account <alias>', '显式指定目标账号', parseAccount)
+  .action((opts, cmd) => run(async options => {
+    const { publicationReceipts } = await import('./src/publication-action.js');
+    return publicationReceipts(options);
+  }, opts, cmd));
+
+publish.command('batch').description('按序串行将本账号多篇已核对草稿正式发表（单窗口逐篇执行）').allowExcessArguments(false)
+  .option('--account <alias>', '显式指定目标账号', parseAccount)
+  .requiredOption('--expect-name <name>', '目标头条号当前显示名')
+  .option('--task-ids <uuids>', '逗号分隔的已核对草稿任务编号列表')
+  .option('--from-verified', '按序选取该账号下已核对的草稿任务')
+  .option('--limit <number>', '配合 --from-verified 限制本次最多发表篇数（默认 5）')
+  .option('--ai-assisted', '使用头条平台的 AI 内容声明')
+  .option('--retry-transient', '允许对上次遇到 7050 且未受理的草稿显式重试')
+  .option('--continue-on-error', '单篇偶发异常关闭窗口并继续下一篇（账号/风控异常仍熔断）')
+  .option('--max-consecutive-failures <number>', '连续失败触发熔断的阈值（默认 2）', '2')
+  .option('--delay-ms <ms>', '篇间基础冷却毫秒数（默认 0）', '0')
+  .option('--jitter-ms <ms>', '篇间随机抖动毫秒数（默认 0）', '0')
+  .option('--result-file <path>', '将脱敏结果写入新文件')
+  .action((opts, cmd) => run(async options => {
+    const { publicationBatchAction } = await import('./src/publication-action.js');
+    return publicationBatchAction(options);
+  }, opts, cmd));
 
 function getCommandSuggestion(args) {
   const words = args.filter(a => !a.startsWith('-'));

@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { confirmEgoPublication, parsePublicationResponse, publicationTime } from '../src/ego-publication.js';
 import { parseJson } from '../src/ego-draft-save.js';
 import { executeVerifiedPublication } from '../src/publication-workflow.js';
+import { publicationBatchAction, publicationReceipts } from '../src/publication-action.js';
 
 const id = '7600000000000000001';
 const publicId = '7600000000000000003';
 const title = '可发表的测试稿';
 const request = { save: '1', pgc_id: id, title };
-const opts = { account: 'account_b', expectName: '办事有谱' };
+const opts = { account: 'account_b', expectName: '测试编辑部' };
 const job = { id: 'fixture', title, signature: 'fixture', binding: 'fixture', result: { article_id: id } };
 
 test('发表回执匹配正式请求、草稿及标题，保留大整数编号', () => {
@@ -145,4 +146,153 @@ test('回查时未在已发布列表，但存在审核中或未通过记录时�
   assert.equal(rejectedRes.error_code, 'PUBLICATION_REJECTED');
   assert.match(rejectedRes.message, /平台审核未通过/);
   assert.equal(stored.state, 'rejected');
+});
+
+test('正式发布遇到 7050 记为瞬态未确认，默认只读核查，显式 --retry-transient 可安全重试', async () => {
+  let stored;
+  let sends = 0;
+  const store = { read: () => stored, write: value => { stored = structuredClone(value); } };
+  const run = (extraOpts = {}) => executeVerifiedPublication({
+    action: 'submit',
+    opts: { ...opts, ...extraOpts },
+    job,
+    store,
+    lookup: async () => [],
+    lookupStatus: async () => ({ total: 0, items: [] }),
+    send: async before => {
+      sends++;
+      before();
+      return sends === 1 ? { code: 7050 } : { code: 0, ids: [publicId] };
+    },
+  });
+
+  const first = await run();
+  assert.equal(first.status, 'unverified');
+  assert.equal(first.error_code, 'PUBLICATION_7050_UNCONFIRMED');
+  assert.equal(stored.state, 'transient_7050');
+  assert.equal(sends, 1);
+
+  // 未传 retryTransient 时保持保守只读，不重复点击
+  const second = await run();
+  assert.equal(second.status, 'unverified');
+  assert.equal(second.error_code, 'PUBLICATION_7050_UNCONFIRMED');
+  assert.equal(sends, 1);
+
+  // 显式传 retryTransient 后，在已查平台确认未受理的前提下安全重投
+  const retried = await run({ retryTransient: true });
+  assert.equal(retried.status, 'submitted');
+  assert.equal(retried.success, true);
+  assert.equal(sends, 2);
+  assert.equal(stored.attempts, 2);
+});
+
+test('批量按序正式发表严格串行单窗执行，支持冷却、异常隔离与风控熔断', async () => {
+  const jobs = [
+    { id: '11111111-1111-4111-8111-111111111111', title: '草稿一', result: { article_id: '7601' } },
+    { id: '22222222-2222-4222-8222-222222222222', title: '草稿二', result: { article_id: '7602' } },
+    { id: '33333333-3333-4333-8333-333333333333', title: '草稿三', result: { article_id: '7603' } },
+  ];
+  const fakeQueue = { verifiedTasks: () => jobs };
+  const sleeps = [];
+  const called = [];
+  let replies = [
+    { success: true, status: 'published', verified: true, article_id: '7601', url: 'https://www.toutiao.com/item/7601/' },
+    { success: false, status: 'unverified', error_code: 'PUBLICATION_7050_UNCONFIRMED', message: '7050' },
+    { success: true, status: 'submitted', verified: false },
+  ];
+  const batch = await publicationBatchAction(
+    { account: 'account_b', expectName: '测试编辑部', fromVerified: true, continueOnError: true, delayMs: 200 },
+    {
+      queue: fakeQueue,
+      sleep: async ms => sleeps.push(ms),
+      browser: async (_method, payload) => {
+        called.push(payload.job.id);
+        assert.equal(payload.opts.closeOnFailure, true);
+        return replies.shift();
+      },
+    },
+  );
+  assert.deepEqual(called, jobs.map(j => j.id));
+  assert.deepEqual(sleeps, [200, 200]);
+  assert.equal(batch.summary.published, 1);
+  assert.equal(batch.summary.submitted, 1);
+  assert.equal(batch.summary.unverified, 1);
+  assert.equal(batch.summary.skipped, 0);
+
+  // 遇到风控验证立即熔断停止后续篇目
+  const called2 = [];
+  replies = [
+    { success: false, status: 'failed', error_code: 'MANUAL_VERIFICATION_REQUIRED', message: '滑块验证' },
+    { success: true, status: 'published', verified: true },
+  ];
+  const stopped = await publicationBatchAction(
+    { account: 'account_b', expectName: '测试编辑部', fromVerified: true, continueOnError: true },
+    {
+      queue: fakeQueue,
+      sleep: async () => {},
+      browser: async (_method, payload) => {
+        called2.push(payload.job.id);
+        return replies.shift();
+      },
+    },
+  );
+  assert.equal(called2.length, 1);
+  assert.equal(stopped.summary.skipped, 2);
+  assert.equal(stopped.summary.stopped_reason, 'FATAL_MANUAL_VERIFICATION_REQUIRED');
+});
+
+test('本机回执只返回与已核对草稿匹配的正式发布记录', () => {
+  const receipt = { status: 'published', verified: true, success: true, account: opts.account, task_id: job.id,
+    article_id: publicId, url: 'https://www.toutiao.com/article/' + publicId + '/', published_at: '2026-11-27T12:00:00+08:00' };
+  const operation = { action: 'publication', state: 'published', binding: job.binding, signature: job.signature, draft_id: id, result: receipt };
+  const queue = { verifiedTasks(account) { assert.equal(account, opts.account); return [job]; } };
+  const read = entry => () => entry;
+  assert.deepEqual(publicationReceipts(opts, { queue, read: read(operation) }).receipts, [receipt]);
+  for (const entry of [null, { ...operation, state: 'accepted' }, { ...operation, signature: 'other' },
+    { ...operation, result: { ...receipt, task_id: 'other' } }]) {
+    assert.deepEqual(publicationReceipts(opts, { queue, read: read(entry) }).receipts, []);
+  }
+});
+
+test('7050 重试必须核全审核与驳回列表，查询失败或不完整时零次提交', async () => {
+  const initial = { action: 'publication', state: 'transient_7050', binding: job.binding,
+    signature: job.signature, expected_name: opts.expectName, draft_id: id, submitted_at: new Date().toISOString() };
+  const empty = { total: 0, items: [] };
+  const unavailable = async () => { throw Error('fixture: unavailable'); };
+  for (const lookupStatus of [undefined, unavailable, async status => status === 'reviewing' ? empty : unavailable(),
+    async () => ({ total: 21, items: [] }), async () => ({ items: [] })]) {
+    let calls = 0;
+    const res = await executeVerifiedPublication({ action: 'submit', opts: { ...opts, retryTransient: true }, job,
+      store: { read: () => initial, write: () => {} }, lookup: async () => [], lookupStatus,
+      send: async before => { calls++; before(); return { code: 0, ids: [id] }; } });
+    assert.equal(calls, 0);
+    assert.equal(res.status, 'unverified');
+  }
+});
+
+test('7050 在后续页发现审核中稿件后记住受理状态，再次重试仅回查', async () => {
+  let stored = { action: 'publication', state: 'transient_7050', binding: job.binding,
+    signature: job.signature, expected_name: opts.expectName, draft_id: id, submitted_at: new Date().toISOString() };
+  const items = Array.from({ length: 20 }, (_, i) => ({ id: String(100 + i), title: '其他稿件' }));
+  items.push({ id, title });
+  let sends = 0;
+  const run = lookupStatus => executeVerifiedPublication({ action: 'submit', opts: { ...opts, retryTransient: true }, job,
+    store: { read: () => stored, write: record => { stored = record; } }, lookup: async () => [], lookupStatus,
+    send: async before => { sends++; before(); return { code: 0, ids: [id] }; } });
+  assert.equal((await run(async () => ({ total: 21, items }))).status, 'reviewing');
+  assert.equal((await run(async () => ({ total: 0, items: [] }))).status, 'submitted');
+  assert.equal(sends, 0);
+});
+
+test('按已核对草稿批量发表，只有省略篇数才使用默认的五篇', async () => {
+  const jobs = Array.from({ length: 7 }, (_, index) => ({ ...job, id: String(index) }));
+  for (const [extra, expected] of [[{}, 5], [{ limit: '2' }, 2]]) {
+    let sends = 0;
+    const batch = await publicationBatchAction({ ...opts, fromVerified: true, ...extra }, {
+      queue: { verifiedTasks: (_account, { limit }) => jobs.slice(0, limit) },
+      browser: async () => { sends++; return { success: true, status: 'submitted' }; },
+    });
+    assert.equal(batch.status, 'completed');
+    assert.equal(sends, expected);
+  }
 });

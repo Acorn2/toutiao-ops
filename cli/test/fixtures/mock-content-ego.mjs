@@ -14,7 +14,7 @@ const visible = { getBoundingClientRect: () => ({ height: 20 }) };
 const text = textContent => ({ ...visible, textContent, innerText: textContent });
 
 export function mockContentEgo({ users = { 'ego-a': '100', 'ego-b': '200' }, loggedOut = [], stalePage = false,
-  staleFilter = false, badFeed = false, staleFeed = false, busy = false, empty = false, emptyText = '没有符合条件的内容',
+  staleFilter = false, badFeed = false, staleFeed = false, busy = false, empty = false, displayedTotal, emptyText = '没有符合条件的内容',
   wrongType = false, badLoginDestination = false, badStatus = false, videoTip = false } = {}) {
   const calls = [];
   return { calls, profiles: async () => Object.keys(users), async taskSpace(_name, { profileId }) {
@@ -66,7 +66,7 @@ export function mockContentEgo({ users = { 'ego-a': '100', 'ego-b': '200' }, log
         querySelector: selector => selector === state.selected ? text(statuses[active])
           : selector === (state.page || '.byte-pagination-item-active') ? text(String(pageNo)) : null,
         querySelectorAll: selector => selector === state.filters ? choices : selector === state.cards ? cards
-          : selector === state.totals ? total ? [text(`共 ${total} 条内容`)] : []
+          : selector === state.totals ? (displayedTotal ?? total) ? [text(`共 ${displayedTotal ?? total} 条内容`)] : []
             : selector.startsWith('[aria-busy') ? busy ? [visible] : [] : empty ? [text(emptyText)] : [],
       };
       const document = { querySelector: selector => selector === state.scope ? scope : text(routes[type][2]) };

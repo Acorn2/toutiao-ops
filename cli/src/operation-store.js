@@ -1,8 +1,10 @@
 import { join } from 'node:path';
-import { openSync, closeSync, unlinkSync } from 'node:fs';
 import { prepareAccount, ensurePrivateDir, readPrivateJson, writePrivateJson } from './account-store.js';
 import { fail } from './errors.js';
-import { acquireAccountLock } from './account-lock.js';
+import { acquireAccountLock, acquireArticleLock } from './account-lock.js';
+import { digest } from './article-records.js';
+
+export const publicationOperationKey = draftId => digest('publication:' + draftId);
 
 export function openOperation(account, signature) {
   const release = acquireAccountLock(account, 'article');
@@ -17,16 +19,6 @@ export function openOperationAt(dir, signature) {
   if (!/^[a-f0-9]{64}$/.test(signature)) fail('INVALID_OPERATION_KEY', '操作记录键必须是内容 SHA-256');
   ensurePrivateDir(dir);
   const path = join(dir, `${signature}.json`);
-  const lock = join(dir, 'article.lock');
-  let descriptor;
-  try { descriptor = openSync(lock, 'wx', 0o600); }
-  catch (error) {
-    if (error.code === 'EEXIST') fail('ACCOUNT_BUSY', '账号已有文章操作或上次异常退出残留锁；请人工核查进程和后台结果');
-    throw error;
-  }
-  return {
-    read: () => readPrivateJson(path),
-    write: entry => writePrivateJson(path, entry),
-    close() { closeSync(descriptor); unlinkSync(lock); },
-  };
+  const close = acquireArticleLock(join(dir, 'article.lock'));
+  return { read: () => readPrivateJson(path), write: entry => writePrivateJson(path, entry), close };
 }

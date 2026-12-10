@@ -1,4 +1,5 @@
 import { makeResult, failureResult } from './result.js';
+import { draftProgress } from './draft-progress.js';
 import { fail } from './errors.js';
 
 function verifiedResult(opts, record, expectedId) {
@@ -25,8 +26,16 @@ export async function executeArticle(opts, input, driver, store) {
   const diagnose = async () => {
     try { return await driver.diagnose?.(stage) || null; } catch { return null; }
   };
+  const progress = (step, diagnostic) => draftProgress(stage, entry, {
+    step, saveStage: /^(wait_save_|reopen_draft|verify_reopened_progress|switch_reopened_editor|refill_|reinsert_|reselect_)/.test(step)
+      ? diagnostic?.save_stage : undefined,
+    persisted: diagnostic?.lookup?.persisted ?? diagnostic?.readback, totalImages: input.images?.length, editingStarted: mutationPossible,
+    mediaFailure: diagnostic?.media_failure,
+  });
   const uncertain = async (error_code, message) => {
-    const result = makeResult(resultOpts, { status: 'unverified', error_code, message, stage, diagnostic: await diagnose() });
+    const diagnostic = await diagnose();
+    const result = makeResult(resultOpts, { status: 'unverified', error_code, message, stage, diagnostic,
+      progress: progress(driver.editorAction, diagnostic) });
     if (entry) {
       try { store.write({ ...entry, state: 'unverified', error_code, stage, diagnostic: result.diagnostic }); }
       catch { result.local_state_error = '本地状态写入失败，请先人工回查后台，不要重复提交'; }
@@ -45,6 +54,39 @@ export async function executeArticle(opts, input, driver, store) {
       return verified;
     }
     if (opts.reconcileOnly || entry || record) {
+      const recoverInitialText = Boolean(record && driver.listVerified && input.images?.length && entry?.action === action
+        && !entry.article_id && !entry.checkpoint && entry.edit_failure?.action === 'wait_save_text'
+        && entry.edit_failure?.error_code === 'SUBMISSION_UNCONFIRMED');
+      if (opts.resume && !opts.reconcileOnly && ((entry?.article_id && entry?.checkpoint?.stage) || recoverInitialText)
+        && typeof driver.resumeFromCheckpoint === 'function') {
+        stage = 'editor';
+        mutationPossible = true;
+        entry.manifest = await driver.resumeFromCheckpoint(input, entry, (id, checkpoint) => {
+          if (entry.article_id && entry.article_id !== id) fail('DRAFT_ID_MISMATCH', '本次进度对应的草稿 ID 已变化');
+          entry.article_id = id;
+          entry.checkpoint = checkpoint;
+          store.write(entry);
+        }, { recoverInitialText });
+        store.write(entry);
+        stage = 'pre_submit';
+        await driver.assertIdentity();
+        await driver.checkReady(input);
+        entry.state = 'submitting';
+        store.write(entry);
+        stage = 'submit';
+        await driver.submit();
+        entry.state = 'unverified';
+        store.write(entry);
+        stage = 'verify';
+        await driver.assertIdentity();
+        const persisted = await driver.findRecord(input, entry);
+        const result = verifiedResult(resultOpts, persisted, entry.article_id);
+        if (result) {
+          store.write({ ...entry, state: 'verified', article_id: persisted.id, result });
+          return result;
+        }
+        return uncertain(persisted?.ambiguous ? 'DUPLICATE_TITLE' : 'PERSISTENCE_UNVERIFIED', '断点续传已执行，但未确认完整持久化记录；禁止认定成功或盲目重试');
+      }
       return uncertain('RECONCILIATION_REQUIRED', record?.progressMessage || '发现历史操作或同标题记录，内容/状态尚未确认；已停止重复创建');
     }
     if (!driver.listVerified) fail('LIST_UNAVAILABLE', '无法确认作品/草稿列表已完整加载，停止写操作');
@@ -94,7 +136,8 @@ export async function executeArticle(opts, input, driver, store) {
     }
     const diagnostic = await diagnose();
     if (diagnostic && failedAction) diagnostic.failed_action = failedAction;
-    const result = failureResult(resultOpts, error, { status: mutationPossible ? 'unverified' : 'failed', stage, diagnostic: diagnostic || null });
+    const result = failureResult(resultOpts, error, { status: mutationPossible ? 'unverified' : 'failed', stage, diagnostic: diagnostic || null,
+      progress: progress(failedAction, diagnostic) });
     if (mutationPossible) {
       if (failedAction && ['editor', 'pre_submit', 'submit'].includes(stage)) {
         entry.edit_failure = { action: failedAction, error_code: result.error_code,

@@ -147,3 +147,13 @@ test('首次绑定限制新别名格式，已有别名仍按原规则核对身�
   const withHeal = invoke(['auth', 'check', '--account', zombieAccount, '--auto-heal']);
   assert.equal(withHeal.result.error_code, 'EGO_ACCOUNT_UNBOUND');
 });
+
+test('批量命令拒绝显式非法篇数，返回参数错误而不访问队列或 Ego', () => {
+  for (const [command, args] of [['publish', ['batch', '--expect-name', '示例', '--from-verified']], ['drafts', ['run']]]) {
+    for (const limit of ['0', '-1', '1.5', 'invalid', '', '9007199254740992']) {
+      const res = invoke([command, ...args, '--account', 'fixture', '--limit', limit]);
+      assert.equal(res.status, 1, command + ' / ' + limit);
+      assert.equal(res.result.error_code, 'INVALID_LIMIT');
+    }
+  }
+});

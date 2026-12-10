@@ -1,10 +1,10 @@
 # toutiao-ops
 
-> 今日头条 Headless 长文章发布底座与本地运营工作台。专为本地开发者、AI 写作流水线（Claude Code, Cursor, Codex, OpenClaw）与多账号运营设计。
+在 Mac 上把 Markdown 图文稿存入指定头条号的草稿箱，重开核对正文、配图和封面。创作者可使用本地工作台，写作工具和定时任务可通过 CLI 按任务编号存稿、回查和发表。
 
-[![Test](https://img.shields.io/badge/tests-107%20passed-brightgreen.svg)]()
+[![离线测试](https://github.com/Acorn2/toutiao-ops/actions/workflows/test.yml/badge.svg?branch=codex%2Farticle-publisher-v1)](https://github.com/Acorn2/toutiao-ops/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)]()
+![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
 
 > [!IMPORTANT]
 > **免责声明与合规守则**：本项目仅供技术研究、本地内容辅助排版与合规长文发布。项目不提供任何黑产式验证码破解、通用弹窗屏蔽或批量滥发机制，存稿与发稿过程严格由创作者人工监管。使用者应严格遵守《今日头条创作者守则》与《平台服务协议》，对发布内容和账号行为自负其责。
@@ -12,14 +12,14 @@
 - **存稿与回查**：保留 Markdown 排版与图文顺序，处理原生图注、封面和站外裸网址，从草稿箱重新打开核对稿件。
 - **多账号管理**：为每个头条号绑定独立的 Ego Profile，写操作前核对稳定账号身份与 PID 文件锁。
 - **AI Agent 友好**：提供结构化的单篇协议与退出码（`draft validate / submit / reconcile`），输出机器友好的脱敏 JSON。
-- **发表与精准状态**：支持从核对草稿进入正式发表（`publish submit / reconcile`），精准捕获已发布、审核中及驳回状态。
+- **发表与精准状态**：支持从核对草稿进入正式发表（`publish submit / reconcile`），区分已受理、审核中、已发布及驳回状态。
 - **本地发稿工作台**：内置零构建 Vue 3 极简工作台，按账号查看草稿箱、本地队列、作品列表与粉丝画像。
 
 外部写稿任务可直接看[单篇草稿接入速查](#单篇草稿接入速查)及[正式发表命令](docs/DRAFT_API.md#正式发表)，运营人员可看[本地工作台用法](#在自己的-mac-上搭建发稿工作台)。Python 接入可参考 [examples/agent_workflow_example.py](examples/agent_workflow_example.py)。
 
 ## 快速开始
 
-本项目在 macOS 上运行，需要 Git 和 Node.js 20 或以上。只做 Markdown 校验或离线预览时，完成下面的源码安装即可。使用头条存稿、账号同步或在工作台打开草稿之前，还需要安装 Ego Lite。
+本项目在 macOS 上运行，需要 Git 和 Node.js 20 或以上。只做 Markdown 校验或离线预览时，完成下面的源码安装即可。使用头条存稿、账号同步或在工作台打开草稿之前，还需要安装 Ego Lite。长文章源码位于下方指定的分支，远端默认分支仍是上游旧版。
 
 ```bash
 git clone --branch codex/article-publisher-v1 https://github.com/Acorn2/toutiao-ops.git
@@ -50,8 +50,8 @@ account="product-news"
 # 可选，仅校验本地文件
 node "$cli" draft validate --content-file "$article"
 
-# 将本篇存入指定账号，并从草稿箱重开核对（支持 --auto-heal 自动安全自愈死进程残留锁）
-node "$cli" draft submit --account "$account" --content-file "$article" --auto-heal
+# 将本篇存入指定账号，并从草稿箱重开核对
+node "$cli" draft submit --account "$account" --content-file "$article"
 ```
 
 Python 调用完整示例可参考 [examples/agent_workflow_example.py](examples/agent_workflow_example.py)。
@@ -79,7 +79,7 @@ Python 调用完整示例可参考 [examples/agent_workflow_example.py](examples
 node "$cli" draft reconcile --account "$account" --task-id "<回执中的 task_id>"
 ```
 
-回查只读取平台草稿，可更新本地记录。如果调用超时且连任务编号也没收到，保持**原账号、原绑定、同一版稿件和配图**再次调用 `draft submit`，即可按版本找回原任务。若返回 `DRAFT_QUEUE_BUSY`，先等在途任务结束；异常退出留下的锁由运营核查。完整 JSON 示例、字段和错误处理见[单篇草稿接入协议 v1](docs/DRAFT_API.md)。
+回查只读取平台草稿，可更新本地记录。如果调用超时且连任务编号也没收到，保持**原账号、原绑定、同一版稿件和配图**再次调用 `draft submit`，即可按版本找回原任务。若返回 `DRAFT_QUEUE_BUSY`，先等在途任务结束。默认保留异常退出留下的锁；核查持有进程和平台记录后，可显式使用 `--auto-heal` 回收已确认死亡进程的锁。完整 JSON 示例、字段和错误处理见[单篇草稿接入协议 v1](docs/DRAFT_API.md)。
 
 ## 安装 Ego Lite 和 ego-browser
 
@@ -114,8 +114,8 @@ ego-browser nodejs -e "console.log(await profiles())"
 在仓库根目录执行绑定和身份检查。把示例别名和两个 ID 换成自己的值。首次绑定推荐用昵称的小写拼音作别名，词之间用 `-`。已有别名可以继续使用，也可以运行 `node cli/index.js auth list` 查看。
 
 ```bash
-node cli/index.js auth bind-ego --account tamen-houlai --profile-id 'PROFILE_ID' --expect-user-id 'NUMERIC_USER_ID'
-node cli/index.js auth check --account tamen-houlai
+node cli/index.js auth bind-ego --account product-news --profile-id 'PROFILE_ID' --expect-user-id 'NUMERIC_USER_ID'
+node cli/index.js auth check --account product-news
 ```
 
 绑定完成后，使用该别名按[单篇草稿接入速查](#单篇草稿接入速查)投递。自定义封面、离线 HTML 预览和批量队列命令见[长文章 CLI 说明](docs/ARTICLE_PUBLISHER_V1.md)。
@@ -155,7 +155,7 @@ node cli/index.js content list --account product-news --type article --status pu
 
 「数据」默认选择所有作品类型和近 7 天范围。选择筛选后点击「读取数据」或「刷新数据」。从「作品」列表点「数据详情」会带入作品 ID，详情同样手动读取。进入「灵感」可切换创作活动和热点推荐。 [CLI 用法](cli/README.md#数据与创作灵感)
 
-「办事有谱」的灵感页同时显示由历史稿件、已读取的平台线索和手动提供的官方通知生成的选题卡。每张卡提供来源链接和待核查事项，手动添加的线索保留在当前工作台会话内。选题卡由本地规则生成。
+灵感页可以显示由历史稿件、已读取的平台线索和手动提供的官方通知生成的选题卡。每张卡提供来源链接和待核查事项，手动添加的线索保留在当前工作台会话内。选题卡由本地规则生成。
 
 ### 离线总览
 
@@ -165,7 +165,11 @@ node cli/index.js content list --account product-news --type article --status pu
 
 ## 验证状态
 
-默认 Ego 草稿流程已在一个真实账号上完成一次图文稿验收。一次 CLI 调用新建草稿，第三条图注自动保存时收到 `7050`，随后从草稿箱重开，核对了三张正文图、三条图注、一个原生外链和单图封面。正式发表以真实后台只读核对及模拟提交、受理与回查验证，首篇正式班次结果以平台回执为准。[测试报告](docs/TEST_REPORT.md)
+Ego 图文草稿已在真实后台完成新建和重开核对，包括正文图片、图注、原生外链及单图封面。正式发表流程的异常分支由模拟页面和回执覆盖，本轮仅做离线回归。[测试报告](docs/TEST_REPORT.md)
+
+`publish submit --retry-transient` 适用于上次正式提交返回 `7050` 的原任务。CLI 核全已发布、审核中及未通过列表后才考虑再次提交。查询失败时保留原记录供回查。批量发表的 `--limit` 必须是正整数，使用 `--from-verified` 时省略该参数默认最多处理 5 篇。
+
+测试 CI 在分支推送和拉取请求时，使用 macOS 运行锁文件安装、语法检查、离线测试和示例稿校验。本地可运行以下检查。
 
 ```bash
 cd cli

@@ -89,10 +89,11 @@ async function matchesBody(page, html, expected) {
 }
 
 export async function observeEgoDraftResponse(page) {
-  await page.cdp('Network.enable', { maxPostDataSize: 131072 });
+  await page.cdp('Network.enable', { maxPostDataSize: 1048576 });
   await page.events();
   const requests = new Map();
   let sequence = 0;
+  let knownSessionDraftId = null;
   const isSave = value => value?.split('?')[0] === SAVE_URL;
   const read = async (method, requestId) => {
     const receipt = await page.cdp(method, { requestId }, { timeout: 2000 }).catch(() => null);
@@ -115,8 +116,12 @@ export async function observeEgoDraftResponse(page) {
     }
 
     const currentId = recordId(await page.url());
+    if (currentId && !knownSessionDraftId) knownSessionDraftId = currentId;
     if (expected.draftId && currentId && expected.draftId !== currentId) fail('DRAFT_ID_MISMATCH', '编辑器草稿 ID 已变化，停止写入');
-    const targetId = expected.draftId || currentId;
+    if (expected.draftId && knownSessionDraftId && expected.draftId !== knownSessionDraftId) {
+      fail('DRAFT_ID_MISMATCH', '编辑器草稿 ID 已变化，停止写入');
+    }
+    const targetId = expected.draftId || currentId || knownSessionDraftId;
     const sameDraft = ({ body, id }) => String(body.save) === '0' && String(body.is_app_preview) !== '1' && body.title === expected.title
       && (!targetId || id === targetId || (!expected.draftId && !id));
     let accepted = null;
@@ -126,9 +131,25 @@ export async function observeEgoDraftResponse(page) {
         requests.delete(requestId);
         continue;
       }
+      if (id && !knownSessionDraftId && !targetId) knownSessionDraftId = id;
       if (request.matchedVersion !== expected) {
         if ((expected.covers && JSON.stringify(coverList(body)) !== JSON.stringify(expected.covers))
           || !await matchesBody(page, body.content, expected)) {
+          // If the blank editor has not confirmed its initial pgc_id yet, an earlier
+          // title-only autosave response can carry the newly allocated pgc_id.
+          if (!targetId && !knownSessionDraftId) {
+            if (status === undefined) continue;
+            if (status >= 200 && status < 300) {
+              const early = await read('Network.getResponseBody', requestId);
+              if (!early?.body) continue;
+              const earlyPayload = parseJson(early.base64Encoded ? Buffer.from(early.body, 'base64').toString('utf8') : early.body);
+              const earlyCode = earlyPayload?.code ?? earlyPayload?.errno ?? earlyPayload?.status_code;
+              if (Number(earlyCode) === 0) {
+                const allocatedId = draftId(earlyPayload.data) || draftId(earlyPayload.data?.article) || draftId(earlyPayload);
+                if (allocatedId) knownSessionDraftId = allocatedId;
+              }
+            }
+          }
           requests.delete(requestId);
           continue;
         }
@@ -142,7 +163,9 @@ export async function observeEgoDraftResponse(page) {
       const payload = parseJson(result.base64Encoded ? Buffer.from(result.body, 'base64').toString('utf8') : result.body);
       const code = payload?.code ?? payload?.errno ?? payload?.status_code;
       if (!/^-?\d{1,9}$/.test(String(code))) continue;
+      const responseDraftId = draftId(payload.data) || draftId(payload.data?.article) || draftId(payload) || id || currentId || knownSessionDraftId;
       if (Number(code) === 7050) {
+        if (responseDraftId && !knownSessionDraftId) knownSessionDraftId = responseDraftId;
         const message = payload.message ?? payload.data?.message;
         onRejected7050(sequence, {
           request: {
@@ -162,16 +185,17 @@ export async function observeEgoDraftResponse(page) {
             ...(message === '保存失败' && { message }),
             ...(payload.reason === '保存失败' && { reason: payload.reason }),
           },
-        });
+        }, responseDraftId || null);
         continue;
       }
       if (Number(code) !== 0) fail('DRAFT_SAVE_REJECTED', `头条拒绝保存当前版本（平台错误码 ${code}）`);
-      const confirmedId = draftId(payload.data) || draftId(payload.data?.article) || draftId(payload) || id || currentId;
+      const confirmedId = responseDraftId;
       const knownId = targetId || accepted?.draftId;
       if (knownId && confirmedId && knownId !== confirmedId) fail('DRAFT_ID_MISMATCH', '平台保存响应的草稿 ID 不一致，停止写入');
+      if (confirmedId && !knownSessionDraftId) knownSessionDraftId = confirmedId;
       accepted = { draftId: confirmedId || knownId, sequence };
     }
-    return { accepted, pendingSequences: Array.from(requests.values(), request => request.sequence) };
+    return { accepted, knownDraftId: knownSessionDraftId, pendingSequences: Array.from(requests.values(), request => request.sequence) };
   };
 }
 
@@ -181,11 +205,11 @@ export async function waitEgoDraftSave(observe, expected, onRejectedSave) {
   let drainDeadline = null;
   let inFlightAtRejection;
   let confirmed = null;
-  const onRejected7050 = (sequence, exchange) => {
+  const onRejected7050 = (sequence, exchange, draftIdFromRejection = null) => {
     if (sequence > rejectedSequence) {
       rejectedSequence = sequence;
       drainDeadline ??= Math.min(deadline, performance.now() + IN_FLIGHT_AFTER_REJECTION_MS);
-      onRejectedSave?.(exchange);
+      onRejectedSave?.(exchange, draftIdFromRejection);
     }
   };
   do {

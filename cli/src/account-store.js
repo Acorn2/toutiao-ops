@@ -41,7 +41,8 @@ export function ensurePrivateDir(path) {
   assertLocalPath(path);
   if (!existsSync(path)) {
     if (!existsSync(dirname(path))) ensurePrivateDir(dirname(path));
-    mkdirSync(path, { mode: 0o700 });
+    try { mkdirSync(path, { mode: 0o700 }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
   if (!lstatSync(path).isDirectory()) fail('UNSAFE_SESSION_PATH', '会话目录类型错误');
   chmodSync(path, 0o700);

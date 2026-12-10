@@ -564,6 +564,8 @@ createApp({
         h('div', { class: 'record-body' }, [
           h('strong', { class: 'record-title' }, row.title),
           h('small', { class: 'record-meta' }, rowMeta(row)),
+          !isDraft && row.needs_attention && h('small', { class: 'record-meta' },
+            [row.error_code, row.message || row.next].filter(Boolean).join(' · ')),
         ]),
         !isDraft && h('span', { class: ['chip', chipTone(row)], title: row.needs_attention ? '需要人工处理' : undefined },
           stages[row.status] || row.status),

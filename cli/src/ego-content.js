@@ -58,12 +58,12 @@ function contentListState({ view, tabNames, statusNames, tabs, page, offset, siz
   const cards = [...scope.querySelectorAll(view.cards)].filter(visible);
   const empty = [...scope.querySelectorAll('.byte-empty, .empty-tip, .empty-text, .empty-content')].some(node =>
     visible(node) && /^(没有符合条件的内容|暂无作品，赶紧去创作吧|暂无(?:符合条件的)?(?:作品|内容|数据|文章|视频|微头条))$/.test(node.textContent.trim()));
-  if (!cards.length && !items.length && empty && page === 1) return { total: 0, rows: [] };
-  if (empty || !cards.length || cards.length !== items.length) return null;
   const counts = [...scope.querySelectorAll(view.totals)].flatMap(node => {
     const match = visible(node) && node.innerText.trim().match(/^共\s*([\d,]+)\s*条内容$/);
     return match ? [Number(match[1].replace(/,/g, ''))] : [];
   });
+  if (!cards.length && !items.length && empty && page === 1 && counts.every(value => value === 0)) return { total: 0, rows: [] };
+  if (empty || !cards.length || cards.length !== items.length) return null;
   const total = counts[0];
   if (!Number.isSafeInteger(total) || total < 1 || counts.some(value => value !== total) ||
     cards.length !== Math.min(size, total - offset)) return null;
@@ -214,9 +214,11 @@ export async function readEgoContent(page, expectedUserId, query, timeout = LIST
   if (feed.status !== status) fail('CONTENT_LIST_UNVERIFIED', '作品请求状态与当前筛选不一致');
   let result = await read(1, 0, feed);
   const { total } = result;
-  if (query.page > Math.ceil(total / query.limit)) return { total, items: [] };
-  const start = (query.page - 1) * query.limit;
-  const end = Math.min(start + query.limit, total);
+  // Internal publication checks request every native page in a single pass.
+  const limit = query.limit ?? total;
+  if (total === 0 || query.page > Math.ceil(total / limit)) return { total, items: [] };
+  const start = (query.page - 1) * limit;
+  const end = Math.min(start + limit, total);
   const size = feed.size;
   const items = [];
   for (let number = 1, offset = 0; offset < end; number++, offset += size) {

@@ -2,7 +2,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { digest, mediaKey } from './article-records.js';
 import { validateImage } from './article-input.js';
 import { checkChallenge } from './auth-guard.js';
-import { fail } from './errors.js';
+import { fail, OperationError } from './errors.js';
 
 const EDITOR = '.ProseMirror';
 const BODY = `${EDITOR}[contenteditable="true"]`;
@@ -16,7 +16,7 @@ const COVER_SLOTS = '.article-cover-images .article-cover-img-wrap';
 const COVER_OPEN = `${COVER_SLOTS}, .article-cover-images .article-cover-add`;
 const COVER_RADIOS = '.article-cover .article-cover-radio-group label.byte-radio';
 
-export function renderEgoHtml({ html, markers }) {
+export function renderEgoHtml({ html, markers, plainOfficialLink }) {
   const root = document.createElement('div');
   root.innerHTML = html;
   // The desktop editor exposes one native subheading style.
@@ -66,22 +66,30 @@ export function renderEgoHtml({ html, markers }) {
   const parts = [...root.childNodes].map(node => {
     const fragment = document.createElement('div');
     fragment.append(node.cloneNode(true));
+    const blockText = fragment.textContent;
     const external = [];
     for (const link of fragment.querySelectorAll('a[href]')) {
       const href = link.getAttribute('href');
-      if (!/^https?:\/\//i.test(href) || link.textContent !== href) continue;
+      if (!/^https?:\/\//i.test(href) || !link.textContent.trim()) continue;
+      const label = link.textContent;
       const host = new URL(href).hostname;
-      if (host === 'toutiao.com' || host.endsWith('.toutiao.com')) link.replaceWith(href);
-      else {
-        links.push(href);
-        link.className = 'pgc-link';
-        external.push(link);
+      if (host === 'toutiao.com' || host.endsWith('.toutiao.com')) {
+        if (label === href) link.replaceWith(href);
+        continue;
       }
+      if (href === plainOfficialLink) {
+        link.replaceWith(label === href ? href : `${label}（${href}）`);
+        continue;
+      }
+      if (label !== href) link.before(document.createTextNode(label));
+      links.push(label === href ? href : { url: href, afterText: label, blockText });
+      link.className = 'pgc-link';
+      external.push({ link, pasteText: label === href ? href : '' });
     }
     const linkedHtml = fragment.innerHTML;
     // The editor strips bare anchors on paste. Insert them with its link tool
     // after the initial text has been saved.
-    for (const link of external) link.replaceWith(link.textContent);
+    for (const { link, pasteText } of external) link.replaceWith(pasteText);
     return { html: fragment.innerHTML, linkedHtml, text: fragment.textContent, slot: slots.get(node) ?? null };
   });
   return { positioned, positions, parts, links };
@@ -126,55 +134,93 @@ function selectImagePosition({ body, position }) {
 }
 
 function imageUploadState({ body, card, drawer, count, upload, phase }) {
-  if (/\/auth\/|login/.test(location.pathname)) return 'login';
+  if (/\/auth\/|login/.test(location.pathname)) return { status: 'login' };
   const challenge = [...document.querySelectorAll('iframe[src*="captcha"], [class*="captcha"], [role="dialog"]')]
     .some(node => node.getBoundingClientRect().height > 0 && (node.matches('iframe[src*="captcha"], [class*="captcha"]')
       || /安全验证|完成验证/.test(node.innerText)));
-  if (challenge) return 'challenge';
+  if (challenge) return { status: 'challenge' };
   const editor = document.querySelector(body);
-  if (!editor) return 'missing_editor';
+  if (!editor) return { status: 'missing_editor' };
   const panel = [...document.querySelectorAll(drawer)].find(n => n.getBoundingClientRect().height > 0);
   const text = panel?.innerText || '';
-  if (/上传失败|上传错误/.test(text)) return 'failed';
-  if (phase === 'file') return document.querySelector(upload) ? 'file_ready' : false;
+  if (phase === 'file') return document.querySelector(upload) ? { status: 'file_ready' } : false;
+  if (/上传失败|上传错误/.test(text)) {
+    const matched = text.match(/[^\n]*(?:上传失败|上传错误)[^\n]*/)?.[0]?.trim().slice(0, 80) || '';
+    return { status: 'panel_upload_failed', panel_text: matched };
+  }
   const cards = editor.querySelectorAll(card);
-  if (cards.length > count) return 'extra';
+  if (cards.length > count) return { status: 'extra_cards', cards: cards.length, expected: count };
   if (cards.length === count) {
     const image = cards[count - 1];
     const display = image.closest('[contenteditable="false"]')?.querySelector('.img-loading-container img');
-    if (display?.complete && display.naturalWidth === 0 && /^https:\/\//.test(display.src)) return 'failed';
-    if (/^https:\/\//.test(image.src) && image.getAttribute('web_uri') && display?.complete && display.naturalWidth) return 'inserted';
+    if (display?.complete && display.naturalWidth === 0 && /^https:\/\//.test(display.src)) {
+      return { status: 'preview_load_failed', cards: cards.length, expected: count };
+    }
+    if (/^https:\/\//.test(image.src) && image.getAttribute('web_uri') && display?.complete && display.naturalWidth) {
+      return { status: 'inserted' };
+    }
     return false;
   }
   if (phase !== 'upload' || !panel || /上传中|正在上传/.test(text)) return false;
   const confirm = [...panel.querySelectorAll('button')].find(n => /^(确定|插入)$/.test(n.textContent.trim()) && !n.disabled && n.getBoundingClientRect().height > 0);
   const loaded = [...panel.querySelectorAll('.byte-tabs-content-item-active img')].some(img => /^https:\/\//.test(img.src) && img.complete && img.naturalWidth);
   const reported = text.match(/已上传\s*(\d+)\s*张图片/);
-  if (reported && Number(reported[1]) > 1) return 'extra';
-  return confirm && (loaded || reported?.[1] === '1' || /上传成功|上传完成/.test(text)) ? 'confirm' : false;
+  if (reported && Number(reported[1]) > 1) return { status: 'extra_uploaded', reported: Number(reported[1]) };
+  return confirm && (loaded || reported?.[1] === '1' || /上传成功|上传完成/.test(text)) ? { status: 'confirm' } : false;
 }
 
 async function clickButton(page, selector, pattern, label) {
-  const indexes = await page.evaluate(({ selector, pattern }) => [...document.querySelectorAll(selector)].flatMap((node, i) =>
-    new RegExp(pattern).test(node.textContent.trim()) && !node.disabled && node.getBoundingClientRect().height > 0 ? [i] : []),
-  { selector, pattern });
-  if (indexes.length !== 1) fail('EGO_MEDIA_CONTROL_UNAVAILABLE', `未唯一找到${label}控件`);
+  const indexes = await page.evaluate(({ selector, pattern, drawerSelector }) => {
+    const all = [...document.querySelectorAll(selector)];
+    const re = new RegExp(pattern);
+    const isClickable = node => re.test(node.textContent.trim()) && !node.disabled && node.getBoundingClientRect().height > 0;
+    if (drawerSelector && selector.startsWith(`${drawerSelector} `)) {
+      const visibleDrawers = [...document.querySelectorAll(drawerSelector)]
+        .filter(node => node.getBoundingClientRect().height > 0 && getComputedStyle(node).visibility !== 'hidden');
+      const topDrawer = visibleDrawers.at(-1);
+      if (topDrawer) {
+        const scoped = all.flatMap((node, i) => topDrawer.contains(node) && isClickable(node) ? [i] : []);
+        if (scoped.length > 0) return scoped;
+      }
+    }
+    return all.flatMap((node, i) => isClickable(node) ? [i] : []);
+  }, { selector, pattern, drawerSelector: DRAWER });
+  if (indexes.length !== 1) fail('EGO_MEDIA_CONTROL_UNAVAILABLE', `未唯一找到${label}控件（匹配 ${indexes.length} 个）`);
   await page.click(`${selector} >> nth=${indexes[0]}`, { label });
 }
 
-export async function insertEgoImage(page, image, index, position) {
+const DEFAULT_IMAGE_UPLOAD_TIMEOUT_MS = 120_000;
+const DEFAULT_PREVIEW_LOAD_GRACE_MS = 2_000;
+
+function throwMediaFailure(code, message, info, onFailure) {
+  const error = new OperationError(code, message);
+  error.mediaFailure = info;
+  onFailure?.(info);
+  throw error;
+}
+
+export async function insertEgoImage(page, image, index, position, options = {}) {
   if (validateImage(image.path).sha256 !== image.sha256) fail('INPUT_CHANGED', '图片在校验后发生变化，停止上传');
   if (!await page.evaluate(selectImagePosition, { body: BODY, position })) {
     fail('IMAGE_POSITION_LOST', `第 ${index + 1} 张图：未找到正文插图位置`);
   }
   await page.click('.syl-toolbar-tool.image.static button', { label: '打开正文图片上传' });
   const params = { body: EDITOR, card: CARD, drawer: DRAWER, upload: IMAGE_UPLOAD, count: index + 1 };
+  const configuredTimeout = Number(process.env.EGO_IMAGE_UPLOAD_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? (Number.isFinite(configuredTimeout) && configuredTimeout > 0
+    ? configuredTimeout : DEFAULT_IMAGE_UPLOAD_TIMEOUT_MS);
+  const previewGraceMs = options.previewGraceMs ?? Math.min(DEFAULT_PREVIEW_LOAD_GRACE_MS, Math.floor(timeoutMs / 4));
+  const deadline = performance.now() + timeoutMs;
   let phase = 'file';
-  // Keep waiting for the current upload. Time passing does not warrant sending
-  // the file again or moving to the next image.
+  let previewFailSince = null;
+  // Keep waiting for the current upload within a bounded timeout so a crashed
+  // or frozen drawer cannot hang a batch queue forever.
   for (;;) {
-    const state = await page.evaluate(imageUploadState, { ...params, phase });
-    switch (state) {
+    const raw = await page.evaluate(imageUploadState, { ...params, phase });
+    const status = typeof raw === 'string' ? raw : raw?.status || false;
+    const detail = raw && typeof raw === 'object' ? raw : {};
+    if (status !== 'preview_load_failed') previewFailSince = null;
+    switch (status) {
       case 'inserted': return;
       case 'file_ready':
         await page.setInputFiles(IMAGE_UPLOAD, [image.path]);
@@ -189,9 +235,49 @@ export async function insertEgoImage(page, image, index, position) {
         await checkChallenge(page);
         break;
       case 'missing_editor': fail('IMAGE_POSITION_LOST', `第 ${index + 1} 张图：上传中未找到正文编辑器`);
+      case 'panel_upload_failed': {
+        const hint = detail.panel_text ? `（${detail.panel_text}）` : '';
+        throwMediaFailure('IMAGE_UPLOAD_PANEL_FAILED', `第 ${index + 1} 张图：上传面板报错${hint}`, {
+          index: index + 1, phase, branch: 'panel_upload_failed',
+          ...(detail.panel_text && { panel_text: detail.panel_text }),
+        }, options.onFailure);
+      }
+      case 'preview_load_failed': {
+        const now = performance.now();
+        if (previewFailSince === null) previewFailSince = now;
+        if (now - previewFailSince >= previewGraceMs || now >= deadline) {
+          throwMediaFailure('IMAGE_PREVIEW_LOAD_FAILED', `第 ${index + 1} 张图：图片已插入但预览加载失败`, {
+            index: index + 1, phase, branch: 'preview_load_failed',
+            ...(detail.cards != null && { cards: detail.cards }),
+            ...(detail.expected != null && { expected: detail.expected }),
+          }, options.onFailure);
+        }
+        await pause(250);
+        break;
+      }
+      case 'extra_cards':
+        throwMediaFailure('IMAGE_INSERT_COUNT_MISMATCH', `第 ${index + 1} 张图：正文插图数量异常（预期 ${detail.expected ?? index + 1}，实际 ${detail.cards ?? '未知'}）`, {
+          index: index + 1, phase, branch: 'extra_cards',
+          ...(detail.cards != null && { cards: detail.cards }),
+          ...(detail.expected != null && { expected: detail.expected }),
+        }, options.onFailure);
+      case 'extra_uploaded':
+        throwMediaFailure('IMAGE_UPLOAD_COUNT_MISMATCH', `第 ${index + 1} 张图：上传面板显示多张图片（${detail.reported ?? '未知'} 张）`, {
+          index: index + 1, phase, branch: 'extra_uploaded',
+          ...(detail.reported != null && { reported: detail.reported }),
+        }, options.onFailure);
       case 'failed':
-      case 'extra': fail('IMAGE_UPLOAD_FAILED', `第 ${index + 1} 张图：上传失败或插入数量异常`);
-      default: await pause(250);
+      case 'extra':
+        throwMediaFailure('IMAGE_UPLOAD_FAILED', `第 ${index + 1} 张图：上传失败或插入数量异常`, {
+          index: index + 1, phase, branch: status,
+        }, options.onFailure);
+      default:
+        if (performance.now() >= deadline) {
+          throwMediaFailure('IMAGE_UPLOAD_TIMEOUT', `第 ${index + 1} 张图：上传或插入超时（>${Math.round(timeoutMs / 1000)}s），编辑器可能卡顿`, {
+            index: index + 1, phase, branch: 'timeout',
+          }, options.onFailure);
+        }
+        await pause(250);
     }
   }
 }
@@ -241,7 +327,9 @@ export function readEgoMedia({ body, card, slots, radios, markers }) {
     placeholder.textContent = markers[sources.length - 1];
     copiedNodes[i].replaceWith(placeholder);
   }
-  copy.querySelectorAll('.syl-placeholder.ProseMirror-widget').forEach(node => node.remove());
+  copy.querySelectorAll('.syl-placeholder.ProseMirror-widget, .ProseMirror-widget, .ProseMirror-trailingBreak').forEach(node => {
+    if (!node.querySelector('img, a.pgc-link, .pgc-img')) node.remove();
+  });
   const covers = [...document.querySelectorAll(slots)].filter(slot => slot.getBoundingClientRect().height > 0).map(slot => {
     const img = slot.querySelector('img');
     return { src: img?.src, ready: !!img?.complete && img.naturalWidth > 0 };
@@ -284,7 +372,13 @@ export async function setEgoCover(page, indexes, sources, onStep, current) {
     const source = sources[indexes[0]];
     const selected = signedAsset(current.covers[0].src);
     const intended = source && signedAsset(source.src, source.uri);
-    if (selected && intended && selected.variant === intended.variant && selected.object === intended.object) return label;
+    if (selected && intended && selected.object === intended.object) return label;
+    if (selected && intended && typeof page.cdp === 'function') {
+      const [coverVisual, ...sourceVisuals] = await sampleRenderedMedia(page, [current.covers[0], ...sources]);
+      const targetVisual = sourceVisuals[indexes[0]];
+      const otherConflict = sourceVisuals.some((visual, idx) => idx !== indexes[0] && sameVisual(coverVisual, visual));
+      if (coverVisual && targetVisual && sameVisual(coverVisual, targetVisual) && !otherConflict) return label;
+    }
   }
   if (!checked) {
     const target = indicatorIndex < 0 ? `${COVER_RADIOS} >> nth=${index}` : `${COVER_RADIOS} .byte-radio-inner >> nth=${indicatorIndex}`;
@@ -310,12 +404,40 @@ export async function setEgoCover(page, indexes, sources, onStep, current) {
     onStep?.(`open_cover_slot_${i + 1}`);
     const slot = `${COVER_OPEN} >> nth=${i}`;
     await page.waitForSelector(slot, { state: 'visible', timeout: 8000 });
-    const replace = await page.evaluate(({ open, replacement, index }) => [...document.querySelectorAll(replacement)]
-      .findIndex(node => node.closest(open) === document.querySelectorAll(open)[index]),
-    { open: COVER_OPEN, replacement: `${COVER_SLOTS} .article-cover-img-replace`, index: i });
-    await page.click(replace >= 0 ? `${COVER_SLOTS} .article-cover-img-replace >> nth=${replace}` : slot, { label: '打开正文图片封面选择器' });
+    const findVisibleReplace = () => page.evaluate(({ open, replacement, index }) => {
+      const targetSlot = document.querySelectorAll(open)[index];
+      const nodes = [...document.querySelectorAll(replacement)];
+      const idx = nodes.findIndex(node => node.closest(open) === targetSlot);
+      if (idx < 0) return { idx: -1, visible: false };
+      const style = getComputedStyle(nodes[idx]);
+      const rect = nodes[idx].getBoundingClientRect();
+      return { idx, visible: rect.height > 0 && rect.width > 0 && style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0 };
+    }, { open: COVER_OPEN, replacement: `${COVER_SLOTS} .article-cover-img-replace`, index: i });
+    let replace = await findVisibleReplace();
+    if (replace.idx >= 0 && !replace.visible && typeof page.hover === 'function') {
+      await page.hover(slot).catch(() => {});
+      replace = await findVisibleReplace();
+    }
+    await page.click(replace.idx >= 0 && replace.visible ? `${COVER_SLOTS} .article-cover-img-replace >> nth=${replace.idx}` : slot, { label: '打开正文图片封面选择器' });
     onStep?.('wait_cover_picker');
-    await page.waitForSelector(`${BODY_PICKER} >> nth=0`, { state: 'visible', timeout: 8000 });
+    const waitForPicker = async (selector, timeout) => {
+      try { await page.waitForSelector(selector, { state: 'visible', timeout }); }
+      catch (error) {
+        if (error?.name === 'OperationError') throw error;
+        await checkChallenge(page);
+        fail('COVER_PICKER_UNAVAILABLE', '等待正文图片封面选择器就绪失败');
+      }
+    };
+    await waitForPicker(DRAWER, 15000);
+    const bodyTab = await page.evaluate(selector => {
+      const tabs = [...document.querySelectorAll(`${selector} .byte-tabs-header-title`)]
+        .filter(node => node.getBoundingClientRect().height > 0 && node.textContent.trim() === '正文图片');
+      return tabs.length === 1 ? (tabs[0].classList.contains('active') ? 'active' : 'inactive') : null;
+    }, DRAWER);
+    if (bodyTab === 'inactive') {
+      await page.click(`${DRAWER} .byte-tabs-header-title:text-is("正文图片")`, { label: '切换到正文图片' });
+    }
+    await waitForPicker(`${BODY_PICKER} >> nth=0`, 20000);
     const choose = async index => {
       onStep?.(`choose_cover_image_${index + 1}`);
       const uri = sources[indexes[index]]?.uri?.replace(/^\//, '');

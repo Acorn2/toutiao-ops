@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { draftProgress } from './draft-progress.js';
 import { executeArticle } from './article-workflow.js';
-import { EgoDraftPage, openListedDraft, readDraftList, verifyEgoIdentity } from './ego-draft-page.js';
+import { EgoDraftPage, checkChallenge, openListedDraft, readDraftList, verifyEgoIdentity } from './ego-draft-page.js';
 import { egoBindingKey, isEgoProfileId, prepareAccount, readAccountMeta, readPrivateJson } from './account-store.js';
-import { openOperation } from './operation-store.js';
+import { openOperation, publicationOperationKey } from './operation-store.js';
 import { failureResult } from './result.js';
 import { fail } from './errors.js';
 import { readEgoPublications } from './ego-published.js';
 import { confirmEgoPublication, lookupPublications } from './ego-publication.js';
-import { digest } from './article-records.js';
 import { assertEgoDraftInput, prepareArticle } from './article-input.js';
 import { executeVerifiedPublication } from './publication-workflow.js';
 import { readEgoContent } from './ego-content.js';
@@ -19,16 +19,18 @@ async function openTask(sdk, profileId) {
   return sdk.taskSpace(`toutiao-${randomUUID()}`, { profileId });
 }
 
-async function endTask(task, result) {
+async function endTask(task, result, { closeOnFailure = false } = {}) {
   if (!task) return;
-  const keepEditorOpen = result?.diagnostic?.keep_editor_open;
+  const keepEditorOpen = !closeOnFailure && result?.diagnostic?.keep_editor_open;
   if (keepEditorOpen) result.editor_handoff = false;
   try {
     if (['inactive', 'unassigned'].includes(task.ownership)) return;
     if (keepEditorOpen || result?.error_code === 'MANUAL_VERIFICATION_REQUIRED') {
       if (task.ownership !== 'user') await task.handOff();
       if (keepEditorOpen) result.editor_handoff = true;
-    } else if (task.ownership !== 'user') await task.finish({ keep: [] });
+    } else if (task.ownership !== 'user') {
+      await task.finish({ keep: [] });
+    }
   } catch { /* The browser result is already recorded. */ }
 }
 
@@ -58,6 +60,10 @@ export async function checkProfile(sdk, { profileId, expectedUserId, resolveProf
 export async function canaryCheck(sdk, { profileId, expectedUserId }) {
   let task;
   let result;
+  const waitVisible = async (page, selector, timeout = 15000) => {
+    if (typeof page.waitForSelector !== 'function') return;
+    await page.waitForSelector(selector, { state: 'visible', timeout }).catch(() => {});
+  };
   try {
     task = await openTask(sdk, profileId);
     const page = task.page('p1');
@@ -77,12 +83,15 @@ export async function canaryCheck(sdk, { profileId, expectedUserId }) {
 
     try {
       await page.goto('https://mp.toutiao.com/profile_v4/manage/draft');
+      await checkChallenge(page);
+      await waitVisible(page, '.manage_draft-wrapper main .draft-page', 15000);
+      await waitVisible(page, '.manage_draft-wrapper .list-count, .manage_draft-wrapper .byte-empty', 15000);
       const draftState = await page.evaluate(() => {
         const menu = !!document.querySelector('.management_tab .byte-menu-item a[href="/profile_v4/manage/draft"]');
         const scope = !!document.querySelector('.manage_draft-wrapper main .draft-page');
         const count = !!document.querySelector('.manage_draft-wrapper .list-count');
         const empty = !!document.querySelector('.manage_draft-wrapper .byte-empty');
-        return { menu, scope, has_list_or_empty: count || empty };
+        return { menu, scope, has_list_or_empty: count || empty, pathname: location.pathname };
       });
       canary.draft_box = {
         healthy: !!(draftState?.menu && draftState?.scope && draftState?.has_list_or_empty),
@@ -94,13 +103,17 @@ export async function canaryCheck(sdk, { profileId, expectedUserId }) {
 
     try {
       await page.goto('https://mp.toutiao.com/profile_v4/graphic/publish');
+      await checkChallenge(page);
+      await waitVisible(page, 'textarea[placeholder*="标题"], input[placeholder*="标题"]', 15000);
+      await waitVisible(page, '.ProseMirror[contenteditable="true"]', 15000);
+      await waitVisible(page, '.footer-draft-save .footer-tip-save', 10000);
       const editorState = await page.evaluate(() => {
         const title = !!document.querySelector('textarea[placeholder*="标题"], input[placeholder*="标题"]');
         const body = !!document.querySelector('.ProseMirror[contenteditable="true"]');
         const footer = !!document.querySelector('.footer-draft-save .footer-tip-save');
         const image_tool = !!document.querySelector('.syl-toolbar-tool.image.static button');
         const cover_radio = !!document.querySelector('.article-cover label.byte-radio');
-        return { title, body, footer, image_tool, cover_radio };
+        return { title, body, footer, image_tool, cover_radio, pathname: location.pathname };
       });
       canary.editor = {
         healthy: !!(editorState?.title && editorState?.body && editorState?.footer && editorState?.image_tool),
@@ -111,14 +124,17 @@ export async function canaryCheck(sdk, { profileId, expectedUserId }) {
     }
 
     try {
-      await page.goto('https://mp.toutiao.com/profile_v4/graphic/content-manage');
+      await page.goto('https://mp.toutiao.com/profile_v4/manage/content/all');
+      await checkChallenge(page);
+      await waitVisible(page, '.all-content, .articles-wrapper', 15000);
+      await waitVisible(page, '.work-manage-header .byte-tabs-header-title, .byte-tabs-header, .byte-tabs-nav', 10000);
       const contentState = await page.evaluate(() => {
-        const tabs = !!document.querySelector('.byte-tabs-header, .byte-tabs-nav, .tab-item');
-        const container = !!document.querySelector('.article-content-manage, .content-manage, .table-container, .byte-table');
-        return { tabs, container };
+        const tabs = !!document.querySelector('.work-manage-header .byte-tabs-header-title, .byte-tabs-header, .byte-tabs-nav, .tab-item');
+        const container = !!document.querySelector('.all-content, .articles-wrapper, .article-content-manage, .content-manage, .table-container, .byte-table');
+        return { tabs, container, pathname: location.pathname };
       });
       canary.content_list = {
-        healthy: !!(contentState?.tabs || contentState?.container),
+        healthy: !!(contentState?.tabs && contentState?.container),
         ...contentState,
       };
     } catch (err) {
@@ -219,14 +235,14 @@ export async function publishVerifiedDraft(sdk, { action, opts, job }) {
     if (!/^[1-9]\d+$/.test(id) || !['submit', 'reconcile'].includes(action)) {
       fail('PUBLICATION_ARGUMENT_INVALID', '正式发表需要有效的保存草稿编号及动作');
     }
-    store = openOperation(opts.account, digest('publication:' + id));
+    store = openOperation(opts.account, publicationOperationKey(id));
     const meta = readAccountMeta(opts.account);
     if (!meta?.userId || egoBindingKey(meta) !== job.binding || job.account !== opts.account) {
       fail('DRAFT_BINDING_CHANGED', '当前账号绑定无法匹配登记时的目标');
     }
     task = await openTask(sdk, meta.egoProfileId);
     const lookup = () => lookupPublications(task.page('p1'), meta.userId, opts.expectName);
-    const lookupStatus = status => readEgoContent(task.page('p1'), meta.userId, { type: 'article', status, page: 1, limit: 20 });
+    const lookupStatus = status => readEgoContent(task.page('p1'), meta.userId, { type: 'article', status, page: 1 });
     const send = async beforeClick => {
       const input = prepareArticle({ account: opts.account, contentFile: job.contentFile,
         title: job.titleOverride, format: job.format, draft: true });
@@ -255,7 +271,7 @@ export async function publishVerifiedDraft(sdk, { action, opts, job }) {
   } catch (error) {
     result = failureResult(opts, error, { task_id: job.id });
   } finally {
-    try { await endTask(task, result); }
+    try { await endTask(task, result, { closeOnFailure: Boolean(opts.closeOnFailure) }); }
     finally { store?.close(); }
   }
   return result;
@@ -303,6 +319,7 @@ export async function openWorkspaceDraft(sdk, { profileId, expectedUserId, draft
 
 export async function saveDraft(sdk, { opts, input }) {
   let task;
+  let stage = 'account';
   let driver;
   let store;
   let result;
@@ -311,19 +328,23 @@ export async function saveDraft(sdk, { opts, input }) {
     const meta = readAccountMeta(opts.account);
     if (!meta?.userId || !isEgoProfileId(meta.egoProfileId)) fail('EGO_ACCOUNT_UNBOUND', '请先用 auth bind-ego 将该别名绑定到指定 Ego Profile');
     if (opts.expectedBinding && egoBindingKey(meta) !== opts.expectedBinding) fail('DRAFT_BINDING_CHANGED', '账号绑定和登记时不一致，初始化浏览器前已停止');
+    stage = 'session';
     task = await openTask(sdk, meta.egoProfileId);
-    driver = new EgoDraftPage(task, meta.userId);
+    driver = new EgoDraftPage(task, meta.userId, { plainOfficialLink: opts.plainOfficialLink });
     result = await executeArticle(opts, input, driver, store);
   } catch (error) {
     let uncertain = false;
-    try { uncertain = !!store?.read(); } catch { uncertain = true; }
-    result = failureResult(opts, error, uncertain ? { status: 'unverified' } : {});
+    let entry;
+    try { entry = store?.read(); uncertain = !!entry; } catch { uncertain = true; }
+    result = failureResult(opts, error, { ...(uncertain && { status: 'unverified' }), progress: draftProgress(stage, entry) });
   }
   finally {
-    try { await endTask(task, result); }
+    try { await endTask(task, result, { closeOnFailure: Boolean(opts.closeOnFailure) }); }
     finally { store?.close(); }
   }
   return { ...result, browser: 'ego', warnings: input.warnings,
+    ...(driver?.draftReopens && { draft_reopens: driver.draftReopens }),
+    ...(driver?.recoveryReasons?.length && { recovery_reasons: driver.recoveryReasons }),
     ...(driver?.rejectedAutosave && { rejected_autosave: driver.rejectedAutosave }),
   };
 }

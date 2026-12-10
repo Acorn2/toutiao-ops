@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { acquireAccountLock, withAccountLock } from './account-lock.js';
 import { BASE_DIR, PRIVATE_JSON_LIMIT, assertLocalPath, egoBindingKey, ensurePrivateDir, listAccounts, readAccountMeta, readPrivateJson, validateAccount, writePrivateJson, writePrivateText } from './account-store.js';
@@ -10,12 +11,28 @@ import { recordId } from './article-records.js';
 import { publishArticle } from './publish-article.js';
 import { failureResult, redact } from './result.js';
 import { fail, OperationError } from './errors.js';
+import { describeDraftProgress } from './draft-progress.js';
 import { renderDraftOverview } from './draft-overview.js';
 import { runEgo } from './ego-runtime.js';
 
 const JOB_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const isJobId = value => typeof value === 'string' && JOB_ID.test(value);
+export function batchLimit(value, defaultLimit = null) {
+  if (value === undefined) return defaultLimit;
+  const limit = Number(value);
+  if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(limit) || limit < 1) {
+    fail('INVALID_LIMIT', '--limit 必须为正的安全整数');
+  }
+  return limit;
+}
+
 const STAGES = ['pending', 'running', 'verified', 'blocked', 'unverified'];
+const FATAL_BATCH_ERRORS = new Set([
+  'AUTH_REQUIRED', 'IDENTITY_UNAVAILABLE', 'MANUAL_VERIFICATION_REQUIRED',
+  'ACCOUNT_MISMATCH', 'DRAFT_BINDING_CHANGED', 'EGO_ACCOUNT_UNBOUND',
+  'EGO_PROFILE_UNAVAILABLE', 'EGO_NOT_INSTALLED', 'ACCOUNT_BUSY',
+  'DRAFT_QUEUE_WRITE_FAILED',
+]);
 const runSystemCommand = promisify(execFile);
 const RECOVERY = {
   AUTH_REQUIRED: '在该账号的 Ego Profile 中重新登录，再按任务编号处理。',
@@ -44,7 +61,20 @@ function draftUrl(result) {
   return null;
 }
 
-function summarizeResult(result, job, reconcileOnly) {
+function extractFailureSnapshot(jobResult) {
+  if (!jobResult || jobResult.read_only || !jobResult.progress) return null;
+  const previous = jobResult.progress;
+  return {
+    stage: previous.stage,
+    step: previous.step,
+    error_code: jobResult.error_code,
+    ...(previous.save_stage && { save_stage: previous.save_stage }),
+    ...(previous.readback && { readback: previous.readback }),
+    ...(previous.media_failure && { media_failure: previous.media_failure }),
+  };
+}
+
+function summarizeResult(result, job, reconcileOnly, isResume = false) {
   const url = draftUrl(result);
   if (result.action === 'draft_save' && result.account === job.account && result.success === true
     && result.status === 'draft_saved' && result.verified === true && url) {
@@ -52,7 +82,27 @@ function summarizeResult(result, job, reconcileOnly) {
   }
   const unverified = reconcileOnly || result.status !== 'failed';
   const error_code = /^[A-Z][A-Z0-9_]+$/.test(result.error_code || '') ? result.error_code : 'DRAFT_RESULT_UNVERIFIED';
-  return { status: unverified ? 'unverified' : 'blocked', result: { verified: false, error_code,
+  const progress = { ...(result.progress || { stage: 'queue' }) };
+  // WorkBuddy immediately reconciles a failed submit. Keep the preceding write
+  // failure visible even when the new read-only attempt stops at a different step.
+  if (job.result?.progress) {
+    const previous = job.result.progress;
+    if (reconcileOnly) {
+      const failure = previous.previous_failure || extractFailureSnapshot(job.result);
+      if (failure) progress.previous_failure = failure;
+      if (previous.initial_failure) progress.initial_failure = previous.initial_failure;
+    } else if (isResume) {
+      const initial = previous.initial_failure || previous.previous_failure || extractFailureSnapshot(job.result);
+      if (initial) progress.initial_failure = initial;
+    }
+    if (reconcileOnly || isResume) {
+      // A failed runtime call may never reach the operation store.
+      for (const key of ['draft_id', 'last_confirmed', 'total_images']) {
+        if (progress[key] == null && previous[key] != null) progress[key] = previous[key];
+      }
+    }
+  }
+  return { status: unverified ? 'unverified' : 'blocked', result: { verified: false, error_code, progress, read_only: reconcileOnly,
     message: redact(String(result.message || '').slice(0, 500)), found: result.diagnostic?.lookup?.found === true } };
 }
 
@@ -65,10 +115,13 @@ function projectJob(job, binding) {
   const next = needsAttention ? RECOVERY[code] || (preserveUncertainty
     ? '按任务编号回查草稿箱。已有草稿时检查标题和完整正文。'
     : '查看错误原因，处理后按任务编号重试。') : null;
+  const progress = unmatched ? { stage: 'account' } : needsAttention && job.result?.progress;
+  const message = unmatched ? next : job.result?.message;
   return { id: job.id, account: job.account, title: job.title, source_name: basename(job.contentFile), version: job.signature.slice(0, 8),
     status, needs_attention: needsAttention, updated_at: job.updatedAt, verified: status === 'verified',
     draft_url: status === 'verified' ? draftUrl(job.result) : null, draft_found: job.result?.found === true,
-    error_code: code || null, message: unmatched ? null : job.result?.message || null, next };
+    error_code: code || null, ...(progress && { progress }),
+    message: progress ? [message, describeDraftProgress(progress)].filter(Boolean).join(' ') : message || null, next };
 }
 
 async function openInDefaultBrowser(file) {
@@ -83,7 +136,9 @@ ObjC.unwrap($.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL(url).path);
 }
 
 export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle, openBrowser = openInDefaultBrowser,
-  readPublications = payload => runEgo('listPublications', payload) } = {}) {
+  readPublications = payload => runEgo('listPublications', payload),
+  checkCanary = payload => runEgo('canaryCheck', payload),
+  sleep = ms => pause(ms) } = {}) {
   const queueDir = join(baseDir, 'draft-queue');
   const jobsDir = join(queueDir, 'jobs');
   const overviewFile = join(queueDir, 'overview.html');
@@ -165,6 +220,23 @@ export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle,
   return {
     overview,
     snapshot,
+    verifiedTasks(account, { ids = null, limit = null } = {}) {
+      validateAccount(account);
+      let rows = readJobs().filter(row => row.account === account && row.status === 'verified' && row.result?.verified && draftUrl(row.result));
+      if (Array.isArray(ids) && ids.length) {
+        for (const id of ids) {
+          if (!isJobId(id)) fail('DRAFT_JOB_INVALID', `无效的草稿任务编号：${id}`);
+        }
+        const byId = new Map(rows.map(row => [row.id, row]));
+        rows = ids.map(id => {
+          const hit = byId.get(id);
+          if (!hit) fail('DRAFT_NOT_VERIFIED', `任务 ${id} 不存在或尚未通过草稿重开核对`);
+          return hit;
+        });
+      }
+      if (Number.isInteger(limit) && limit > 0) rows = rows.slice(0, limit);
+      return rows;
+    },
     verifiedTask(account, id) {
       validateAccount(account);
       if (!isJobId(id)) fail('DRAFT_JOB_INVALID', '请提供完整的草稿任务编号');
@@ -281,20 +353,49 @@ export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle,
       const account = validateAccount(opts.account);
       const jobId = opts.id || opts.taskId;
       if (jobId && !isJobId(jobId)) fail('DRAFT_JOB_INVALID', '请使用总览中显示的完整任务编号');
+      const continueOnError = Boolean(opts.continueOnError);
+      const resume = Boolean(opts.resume);
+      const maxConsecutiveFailures = Number.isInteger(Number(opts.maxConsecutiveFailures)) && Number(opts.maxConsecutiveFailures) > 0
+        ? Number(opts.maxConsecutiveFailures) : 2;
+      const delayMs = Number.isFinite(Number(opts.delayMs)) && Number(opts.delayMs) > 0 ? Number(opts.delayMs) : 0;
+      const jitterMs = Number.isFinite(Number(opts.jitterMs)) && Number(opts.jitterMs) > 0 ? Number(opts.jitterMs) : 0;
+      const limit = batchLimit(opts.limit);
       return withQueueLock(async () => {
-        const jobs = readJobs().filter(job => job.account === account && (jobId ? job.id === jobId : job.status === 'pending'));
+        let jobs = readJobs().filter(job => job.account === account && (jobId ? job.id === jobId : job.status === 'pending'));
         if (jobId && !jobs.length) fail('DRAFT_JOB_NOT_FOUND', '指定账号没有这条发稿任务');
+        if (!jobId && limit) jobs = jobs.slice(0, limit);
+        if (opts.canary && jobs.length) {
+          const meta = readAccountMeta(account, baseDir);
+          if (!meta?.userId || !meta?.egoProfileId) fail('EGO_ACCOUNT_UNBOUND', '请先用 auth bind-ego 绑定该账号');
+          const probe = await checkCanary({ profileId: meta.egoProfileId, expectedUserId: meta.userId });
+          if (!probe?.healthy) {
+            fail('CANARY_FAILED', probe?.message || '批量执行前探活未通过，已熔断停止');
+          }
+        }
         const tasks = [];
-        for (const job of jobs) {
+        let consecutiveFailures = 0;
+        let stoppedReason = null;
+        let totalReopens = 0;
+        const recoveryEvents = [];
+        for (const [index, job] of jobs.entries()) {
+          if (index > 0 && (delayMs > 0 || jitterMs > 0)) {
+            const waitMs = delayMs + (jitterMs > 0 ? Math.floor(Math.random() * jitterMs) : 0);
+            if (waitMs > 0) await sleep(waitMs);
+          }
           const binding = egoBindingKey(readAccountMeta(account, baseDir));
           if (opts.expectedBinding && (binding !== opts.expectedBinding || job.binding !== binding)) {
             fail('DRAFT_BINDING_CHANGED', '当前账号绑定与预览时不一致');
           }
           const recovery = ['running', 'unverified', 'verified'].includes(job.status);
-          const reconcileOnly = !!opts.reconcileOnly || recovery;
+          const shouldResume = resume && !!jobId && ['running', 'unverified'].includes(job.status) && !opts.reconcileOnly;
+          const reconcileOnly = !!opts.reconcileOnly || (recovery && !shouldResume);
           const lookupBeforeWrite = opts.reconcileOnly && !recovery;
-          const execution = { account, title: job.titleOverride, contentFile: job.contentFile, format: job.format,
-            draft: true, browser: 'ego', expectedSignature: job.signature, expectedBinding: job.binding, reconcileOnly };
+          const execution = {
+            account, title: job.titleOverride, contentFile: job.contentFile, format: job.format,
+            draft: true, browser: 'ego', expectedSignature: job.signature, expectedBinding: job.binding, reconcileOnly,
+            ...(shouldResume && { resume: true }),
+            ...(continueOnError && { closeOnFailure: true }),
+          };
           let result;
           if (job.binding !== binding) {
             const error = new OperationError(binding ? 'DRAFT_BINDING_CHANGED' : 'EGO_ACCOUNT_UNBOUND', '当前账号绑定无法匹配登记时的目标');
@@ -307,23 +408,62 @@ export function createDraftQueue({ baseDir = BASE_DIR, publish = publishArticle,
             try { result = await publish(execution); }
             catch (error) { result = failureResult(execution, error, { status: 'unverified' }); }
           }
-          const finished = { ...job, ...summarizeResult(result, job, reconcileOnly), updatedAt: new Date().toISOString() };
+          if (Number.isInteger(result?.draft_reopens)) totalReopens += result.draft_reopens;
+          if (Array.isArray(result?.recovery_reasons) && result.recovery_reasons.length) {
+            recoveryEvents.push({ task_id: job.id, title: job.title, reasons: result.recovery_reasons });
+          }
+          const finished = { ...job, ...summarizeResult(result, job, reconcileOnly, shouldResume), updatedAt: new Date().toISOString() };
           // An inconclusive, read-only lookup must not consume a pending first submission.
           if (lookupBeforeWrite && finished.status !== 'verified') {
             tasks.push(projectJob(finished, binding));
+            stoppedReason = finished.result?.error_code || 'READONLY_UNVERIFIED';
             break;
           }
           try { saveJob(finished); }
           catch {
-            tasks.push(projectJob({ ...job, status: 'unverified', result: { error_code: 'DRAFT_QUEUE_WRITE_FAILED', message: '无法记录本次结果，按任务编号回查。' } }, binding));
+            const saved = finished.result;
+            const draftId = saved.article_id || saved.progress?.draft_id;
+            const progress = { stage: 'queue', ...(draftId && { draft_id: draftId }),
+              ...(saved.progress?.last_confirmed && { last_confirmed: saved.progress.last_confirmed }) };
+            tasks.push(projectJob({ ...job, status: 'unverified', result: { error_code: 'DRAFT_QUEUE_WRITE_FAILED',
+              progress, message: '无法记录本次结果，按任务编号回查。' } }, binding));
+            stoppedReason = 'DRAFT_QUEUE_WRITE_FAILED';
             break;
           }
           tasks.push(projectJob(finished, binding));
-          if (finished.status !== 'verified') break;
+          if (finished.status === 'verified') {
+            consecutiveFailures = 0;
+          } else {
+            consecutiveFailures++;
+            const errCode = finished.result?.error_code;
+            if (!continueOnError) {
+              stoppedReason = errCode || finished.status;
+              break;
+            }
+            if (FATAL_BATCH_ERRORS.has(errCode)) {
+              stoppedReason = `FATAL_${errCode}`;
+              break;
+            }
+            if (consecutiveFailures >= maxConsecutiveFailures) {
+              stoppedReason = 'CIRCUIT_BREAKER_CONSECUTIVE_FAILURES';
+              break;
+            }
+          }
         }
         const status = tasks.some(task => task.status === 'unverified') ? 'unverified' : tasks.some(task => task.status === 'blocked') ? 'failed' : 'completed';
         const { overview_file, overview_error } = overview();
-        return { success: status === 'completed', action: 'draft_queue_run', account, status, tasks, overview_file, overview_error };
+        const summary = {
+          total: jobs.length,
+          processed: tasks.length,
+          verified: tasks.filter(t => t.status === 'verified').length,
+          unverified: tasks.filter(t => t.status === 'unverified').length,
+          failed: tasks.filter(t => t.status === 'blocked').length,
+          skipped: Math.max(0, jobs.length - tasks.length),
+          stopped_reason: stoppedReason,
+          total_reopens: totalReopens,
+          ...(recoveryEvents.length && { recovery_events: recoveryEvents }),
+        };
+        return { success: status === 'completed', action: 'draft_queue_run', account, status, tasks, summary, overview_file, overview_error };
       });
     },
   };

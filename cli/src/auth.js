@@ -43,7 +43,18 @@ export async function checkCanary(opts, { baseDir = BASE_DIR, browser = runEgo }
     const meta = readAccountMeta(opts.account, baseDir);
     checkBindingSnapshot(meta, opts.binding);
     if (!meta?.userId || !isEgoProfileId(meta.egoProfileId)) fail('EGO_ACCOUNT_UNBOUND', '请用 auth bind-ego 绑定已登录的 Ego Profile');
-    const result = requireResult(await browser('canaryCheck', { profileId: meta.egoProfileId, expectedUserId: meta.userId }));
+    const raw = await browser('canaryCheck', { profileId: meta.egoProfileId, expectedUserId: meta.userId });
+    if (raw && typeof raw === 'object' && raw.canary) {
+      return {
+        ...raw,
+        status: raw.healthy ? 'healthy' : 'failed',
+        ...(!raw.healthy && { error_code: raw.error_code || 'CANARY_FAILED' }),
+        action: 'auth_canary',
+        account: opts.account,
+        browser: 'ego',
+      };
+    }
+    const result = requireResult(raw);
     return { ...result, action: 'auth_canary', account: opts.account, browser: 'ego' };
   }, baseDir);
 }

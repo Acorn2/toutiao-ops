@@ -73,6 +73,7 @@ test('Ego 已选单图且首图一致时跳过选图，错误封面仍进入选�
   const page = { evaluate: async () => [{ checked: true }], waitForFunction: () => { throw new Error('进入选图流程'); } };
   const select = url => setEgoCover(page, [0], [source], undefined, { mode: '单图', covers: [{ ready: true, src: url }] });
   assert.equal(await select(src.replace('=old', '=renewed')), '单图');
+  assert.equal(await select('https://image-tt-private.toutiao.com/tos-fixture/image-1~tplv-tt-cs0:640:360.jpeg?x-orig-sign=renewed'), '单图');
   await assert.rejects(select(src.replace('image-1', 'image-2')), /进入选图流程/);
 });
 test('Ego 图文回查容许签名轮换，拒绝图注变更、不同对象和不同裁剪参数', () => {
@@ -116,7 +117,7 @@ test('Ego 匹配当前自动保存回执，忽略相同稿件的预览请求', a
   const url = 'https://mp.toutiao.com/mp/agw/article/publish';
   const events = ['wrong-draft', 'old-content', 'preview-json', 'preview-form', 'save'].flatMap(requestId => {
     const body = {
-      save: '0', pgc_id: requestId === 'wrong-draft' ? '1002' : '9007199254740993123',
+      save: '0', pgc_id: requestId === 'wrong-draft' ? '1002' : '7600000000000000111',
       title: '验收标题', content: requestId === 'old-content' ? '<p>上一版</p>' : '<p>当前版</p>',
     };
     if (requestId.startsWith('preview')) body.is_app_preview = 1;
@@ -133,17 +134,17 @@ test('Ego 匹配当前自动保存回执，忽略相同稿件的预览请求', a
     cdp: async (method, { requestId } = {}) => {
       if (method !== 'Network.getResponseBody') return {};
       accepted.push(requestId);
-      return { body: requestId === 'preview-json' ? '{"code":7050}' : '{"code":0,"data":{"pgc_id":9007199254740993123}}' };
+      return { body: requestId === 'preview-json' ? '{"code":7050}' : '{"code":0,"data":{"pgc_id":7600000000000000111}}' };
     },
     events: async () => { if (clear) { clear = false; return []; } return events.splice(0); },
-    url: async () => 'https://mp.toutiao.com/profile_v4/graphic/publish?pgc_id=9007199254740993123',
+    url: async () => 'https://mp.toutiao.com/profile_v4/graphic/publish?pgc_id=7600000000000000111',
     evaluate: async (_fn, html) => shape(html.replace(/<\/?p>/g, '')),
   };
   const saved = await waitEgoDraftSave(await observeEgoDraftResponse(page), {
-    draftId: '9007199254740993123', title: '验收标题', images: [], snapshot: contentSnapshot(shape('当前版')),
+    draftId: '7600000000000000111', title: '验收标题', images: [], snapshot: contentSnapshot(shape('当前版')),
   });
   assert.deepEqual(accepted, ['save']);
-  assert.equal(saved.draftId, '9007199254740993123');
+  assert.equal(saved.draftId, '7600000000000000111');
 });
 test('Ego 匹配 7050 后立即恢复，仅接受更新的成功回执', async () => {
   const observe = sequence => async (_expected, onRejected7050) => {
@@ -187,6 +188,41 @@ test('7050 后在途请求一直未返回时，有界退出且保留拒绝原因
   };
   await assert.rejects(waitEgoDraftSave(observe, {}), { code: 'DRAFT_SAVE_7050_UNCONFIRMED' });
   assert.ok(reads > 1);
+});
+test('空白编辑器标题先行保存分配草稿 ID 后正文遇 7050，仍能回传已确认 ID 供重开兜底', async () => {
+  const url = 'https://mp.toutiao.com/mp/agw/article/publish';
+  const events = [
+    { method: 'Network.requestWillBeSent', params: { requestId: 'title-only',
+      request: { method: 'POST', url, postData: JSON.stringify({ save: 0, title: '首稿标题', content: '<p></p>' }) } } },
+    { method: 'Network.responseReceived', params: { requestId: 'title-only', response: { url, status: 200 } } },
+    { method: 'Network.requestWillBeSent', params: { requestId: 'body-7050',
+      request: { method: 'POST', url, postData: JSON.stringify({ save: 0, title: '首稿标题', content: '<p>完整正文</p>' }) } } },
+    { method: 'Network.responseReceived', params: { requestId: 'body-7050', response: { url, status: 200 } } },
+  ];
+  let clear = true;
+  const shape = text => ({ structure: [['p', [text]]], links: [], images: [] });
+  const page = {
+    cdp: async (method, { requestId } = {}) => {
+      if (method !== 'Network.getResponseBody') return {};
+      return {
+        body: requestId === 'title-only'
+          ? '{"code":0,"data":{"pgc_id":"74400001"}}'
+          : '{"code":7050,"message":"保存失败"}',
+      };
+    },
+    events: async () => { if (clear) { clear = false; return []; } return events.splice(0); },
+    url: async () => 'https://mp.toutiao.com/profile_v4/graphic/publish',
+    evaluate: async (_fn, html) => shape(html.replace(/<\/?p>/g, '')),
+  };
+  let capturedDraftId = null;
+  const observe = await observeEgoDraftResponse(page);
+  await assert.rejects(
+    waitEgoDraftSave(observe, {
+      draftId: null, title: '首稿标题', images: [], snapshot: contentSnapshot(shape('完整正文')),
+    }, (_exchange, id) => { capturedDraftId = id; }),
+    { code: 'DRAFT_SAVE_7050_UNCONFIRMED' },
+  );
+  assert.equal(capturedDraftId, '74400001');
 });
 test('Ego 图注分别报告定位、焦点、粘贴和回读失败', async () => {
   for (const phase of ['LOCATE', 'FOCUS', 'PASTE', 'READBACK']) {

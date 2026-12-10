@@ -21,7 +21,11 @@ async function setup(t) {
     saves.push({ ...opts, input });
     return opts.reconcileOnly ? { success: true, account: opts.account, action: 'draft_save', verified: true, status: 'draft_saved',
       url: 'https://mp.toutiao.com/profile_v4/graphic/publish?pgc_id=42', article_id: '42' }
-      : { status: 'unverified', error_code: 'PERSISTENCE_UNVERIFIED' };
+      : { status: 'unverified', error_code: 'PERSISTENCE_UNVERIFIED', progress: {
+        stage: 'verify', step: 'verify_list_record', editing_started: true, draft_id: '42',
+        last_confirmed: 'image_2', total_images: input.images.length,
+        readback: { images: 1, filled_captions: 0, empty_caption_positions: [1] },
+      } };
   }, browser: async (method, payload) => { opens.push({ method, payload }); return { success: true }; } });
   const server = createWorkspaceServer(data);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -70,7 +74,15 @@ test('工作台从图文预览、指定账号单篇存稿到只读回查和打�
   assert.equal((await post('register', { account, id: preview.id })).id, task.id);
   assert.equal(readdirSync(join(baseDir, 'workspace-imports')).length, 1);
   const run = { account, binding, id: task.id, previewId: preview.id };
-  assert.equal((await post('run-task', run)).status, 'unverified');
+  const failed = await post('run-task', run);
+  assert.equal(failed.status, 'unverified');
+  assert.equal(failed.draft_url, null);
+  assert.deepEqual(failed.progress.readback, { images: 1, filled_captions: 0, empty_caption_positions: [1] });
+  assert.match(failed.message, /上次确认已存第 2 张图。.*重开读到 1\/2 张图/);
+  const refreshed = await (await fetch(origin + '/api/workspace')).json();
+  const row = refreshed.accounts.find(item => item.account === account).tasks.find(item => item.id === task.id);
+  assert.deepEqual(row.progress, failed.progress);
+  assert.equal(row.message, failed.message);
   assert.equal(saves.length, 1);
   assert.equal(saves[0].account, 'beta');
   assert.equal(saves[0].reconcileOnly, false);

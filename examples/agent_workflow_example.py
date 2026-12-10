@@ -41,7 +41,7 @@ def main():
     print(f"✅ 校验通过: 标题「{res.get('title')}」，配图 {res.get('image_count')} 处\n")
 
     print(f"=== Step 2: 存入草稿箱 ({ACCOUNT_ALIAS}) ===")
-    code, res = run_cli("draft", "submit", "--account", ACCOUNT_ALIAS, "--content-file", str(ARTICLE_PATH), "--auto-heal")
+    code, res = run_cli("draft", "submit", "--account", ACCOUNT_ALIAS, "--content-file", str(ARTICLE_PATH))
     status = res.get("status")
     task_id = res.get("task_id")
 

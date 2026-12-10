@@ -10,10 +10,13 @@ const events = join(dir, 'platform-events');
 const log = event => appendFileSync(events, event + '\n');
 Object.assign(EgoDraftPage.prototype, {
   async assertIdentity() {
+    this.editorAction = 'verify_identity';
     log('identity');
+    if (process.env.DRAFT_TEST_IDENTITY === 'fail') throw Error('unclassified SDK exception');
     if (this.userId !== '100') throw Error('Unexpected test identity');
   },
   async findRecord(input, entry) {
+    this.editorAction = 'open_draft_list';
     this.listVerified = true;
     log('lookup');
     if (!existsSync(record)) return null;
@@ -26,7 +29,11 @@ Object.assign(EgoDraftPage.prototype, {
   async prepare(input, checkpoint) {
     log('edit');
     this.fixtureArticle = { title: input.title, signature: input.signature };
-    checkpoint('137', {});
+    checkpoint('137', { stage: 'image_1' });
+    if (process.env.DRAFT_TEST_CAPTION === 'fail') {
+      this.editorAction = 'fill_caption_1';
+      throw Error('unclassified SDK exception');
+    }
     return { signature: input.signature };
   },
   async checkReady() {},
