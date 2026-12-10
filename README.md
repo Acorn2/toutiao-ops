@@ -2,7 +2,6 @@
 
 在 Mac 上把 Markdown 图文稿存入指定头条号的草稿箱，重开核对正文、配图和封面。创作者可使用本地工作台，写作工具和定时任务可通过 CLI 按任务编号存稿、回查和发表。
 
-[![离线测试](https://github.com/Acorn2/toutiao-ops/actions/workflows/test.yml/badge.svg?branch=codex%2Farticle-publisher-v1)](https://github.com/Acorn2/toutiao-ops/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
 
@@ -169,7 +168,7 @@ Ego 图文草稿已在真实后台完成新建和重开核对，包括正文图�
 
 `publish submit --retry-transient` 适用于上次正式提交返回 `7050` 的原任务。CLI 核全已发布、审核中及未通过列表后才考虑再次提交。查询失败时保留原记录供回查。批量发表的 `--limit` 必须是正整数，使用 `--from-verified` 时省略该参数默认最多处理 5 篇。
 
-测试 CI 在分支推送和拉取请求时，使用 macOS 运行锁文件安装、语法检查、离线测试和示例稿校验。本地可运行以下检查。
+在本机运行以下检查。
 
 ```bash
 cd cli
